@@ -429,9 +429,10 @@ int wmain(int argc, wchar_t** argv)
     int    rc = 1;
     LPVOID parkStub = nullptr;
     bool   armed = false;
-    // The target parked but no hit was read: cleanup must neither disarm nor
-    // free the park stub, or the parked thread executes freed memory (F).
-    bool   parkedNoHit = false;
+    // The target parked but its hit record was never read, and it was released
+    // without a snapshot (disarm first, then the parked thread moved off the
+    // stub and resumed). Set in the wait loop, read by the timeout line.
+    bool   releasedWithoutHit = false;
     // Why RECHECK polling stopped, for the timeout line (null: it did not).
     const wchar_t* recheckStoppedBecause = nullptr;
     // True only when polling stopped after failed calls: then, and only then,
@@ -929,9 +930,15 @@ int wmain(int argc, wchar_t** argv)
             else if (rcf.Changed != 0 || rcf.State == HVSNAP_RECHECK_PARKED)
             {
                 // A park that landed after the final QUERY must get its grace
-                // wait too: reported as no hit, cleanup would disarm and free
-                // the park stub under the parked thread, and crash the target.
-                if (rcf.State == HVSNAP_RECHECK_PARKED)
+                // wait too: reported as no hit, cleanup would have freed the
+                // park stub under the parked thread, and crashed the target.
+                // "Parked" and "hit" are two flags: the park claims Hit, writes
+                // the register payload, publishes HitTid, and only then sets
+                // HitReady, which is what QUERY reports. The gap is the few
+                // dozen instructions in between, so a short retry bridges it.
+                const bool parked = (rcf.State == HVSNAP_RECHECK_PARKED);
+                const DWORD graceMs = parked ? 5000 : 1000;
+                if (parked)
                 {
                     wprintf(L"[*] RECHECK (final): the target has parked; reading the hit\n");
                 }
@@ -940,7 +947,7 @@ int wmain(int argc, wchar_t** argv)
                     wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
                             rcf.OldGpa, rcf.NewGpa);
                 }
-                const DWORD graceDeadline = GetTickCount() + 1000;
+                const DWORD graceDeadline = GetTickCount() + graceMs;
                 while (GetTickCount() < graceDeadline)
                 {
                     if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) && st.Hit != 0)
@@ -951,10 +958,56 @@ int wmain(int argc, wchar_t** argv)
                     }
                     Sleep(2);
                 }
-                parkedNoHit = (rcf.State == HVSNAP_RECHECK_PARKED && !hit);
+                if (parked && !hit)
+                {
+                    //
+                    // The record never became readable. Release the target the
+                    // way the hit path ends (F, review of e77c701): disarm
+                    // FIRST, because the disarm restores the page table entry,
+                    // flushes, and releases the driver's lock on the target's
+                    // page (a process that exits with that lock held bugchecks
+                    // the host, PROCESS_HAS_LOCKED_PAGES); and only then move
+                    // any thread parked on the stub back to the target address
+                    // and resume it. The trap is never left armed on purpose.
+                    //
+                    wprintf(L"[!] The target parked, but its hit record was not read in %lu ms. "
+                            L"Releasing it without a snapshot.\n", graceMs);
+                    DWORD dr = 0;
+                    if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &dr, nullptr))
+                    {
+                        armed = false;
+                    }
+                    else
+                    {
+                        wprintf(L"[!] DISARM failed (err %lu); the parked thread is left alone.\n", GetLastError());
+                    }
+                    if (!armed)
+                    {
+                        const unsigned long long stubVa = reinterpret_cast<unsigned long long>(parkStub);
+                        size_t fixed = 0;
+                        for (DWORD tid : EnumThreadIds(pid))
+                        {
+                            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
+                                                   FALSE, tid);
+                            if (th == nullptr) { continue; }
+                            alignas(16) CONTEXT ctx{};
+                            ctx.ContextFlags = CONTEXT_CONTROL;
+                            if (GetThreadContext(th, &ctx) && ctx.Rip == stubVa)
+                            {
+                                ctx.Rip = rip;
+                                if (SetThreadContext(th, &ctx)) { ++fixed; }
+                            }
+                            ResumeThread(th);
+                            CloseHandle(th);
+                        }
+                        wprintf(L"[+] Released: moved %zu parked thread(s) off the park stub and resumed the threads.\n", fixed);
+                        releasedWithoutHit = true;
+                        rc = 2;
+                    }
+                }
             }
         }
-        if (!hit)
+        if (!hit && !releasedWithoutHit)
         {
             HVSNAP_STATE last{};
             DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &last, sizeof(last), &ret, nullptr);
@@ -1106,10 +1159,17 @@ int wmain(int argc, wchar_t** argv)
 
     // --- restore & resume ---
     {
-        // 1) DISARM first (driver restores the NPT to the original large page).
+        // 1) DISARM first (driver restores the NPT to the original large page,
+        //    and releases its lock on the target's page).
         DWORD ret = 0;
-        DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr);
-        armed = false;
+        if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
+        {
+            armed = false;
+        }
+        else
+        {
+            wprintf(L"[!] DISARM failed (err %lu).\n", GetLastError());
+        }
 
         // 2) fix any thread parked on the stub (RIP -> original rip), resume all.
         std::vector<DWORD> tids = EnumThreadIds(pid);
@@ -1169,25 +1229,32 @@ int wmain(int argc, wchar_t** argv)
     }
 
 cleanup:
-    if (parkedNoHit)
+    if (armed)
     {
-        // The target is parked on the park stub. Disarming would free that
-        // stub under the parked thread. Leave the trap armed and say so.
-        wprintf(L"[!] The target is parked and no hit was read: the trap is left armed and the park stub left in place, "
-                L"so that nothing is freed under the parked thread. Disarm, or unload the driver, only after the target has exited.\n");
-    }
-    if (armed && !parkedNoHit)
-    {
+        // DISARM before anything else happens to the target, and it must
+        // succeed first: it restores the page table entry, flushes, and
+        // releases the driver's lock on the target's page. A target that
+        // exits with that lock held bugchecks the host (PROCESS_HAS_LOCKED_PAGES),
+        // and the park stub must not be freed under a parked thread.
         DWORD ret = 0;
-        DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr);
+        if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
+        {
+            armed = false;
+        }
+        else
+        {
+            wprintf(L"[!] DISARM failed (err %lu): the driver still holds its lock on the target's page. "
+                    L"The target is not terminated and the park stub is not freed; disarm, or unload the driver, "
+                    L"only after the target has exited.\n", GetLastError());
+        }
     }
-    if (parkStub != nullptr && proc != nullptr && !parkedNoHit) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
+    if (!armed && parkStub != nullptr && proc != nullptr) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
     // If we launched the target and never reached a clean thaw (rc != 0), don't
     // leave a suspended/half-initialized process behind -- kill it.
-    if (launched && rc != 0 && proc != nullptr)
+    if (launched && rc != 0 && proc != nullptr && !armed)
     {
-        wprintf(parkedNoHit ? L"[!] Terminating launched target (parked, no hit read).\n"
-                            : L"[!] Terminating launched target (setup failed before freeze).\n");
+        wprintf(releasedWithoutHit ? L"[!] Terminating launched target (released without a snapshot).\n"
+                                   : L"[!] Terminating launched target (setup failed before freeze).\n");
         TerminateProcess(proc, 1);
     }
     if (hLaunchThread != nullptr) { CloseHandle(hLaunchThread); }
