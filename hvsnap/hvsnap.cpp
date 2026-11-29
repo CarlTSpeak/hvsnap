@@ -1818,7 +1818,10 @@ SvDisarmNptTrap (
     //
     if (g_Target.Pde != nullptr)
     {
-        *g_Target.Pde = g_Target.SavedPde;
+        // One 64-bit store, like the three other PDE publications (ARM and the
+        // two in RECHECK): no concurrent walker can see a half-written entry.
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(g_Target.Pde),
+                              static_cast<LONG64>(g_Target.SavedPde.AsUInt64));
     }
     SvFlushNestedTlbAllProcessors();
 

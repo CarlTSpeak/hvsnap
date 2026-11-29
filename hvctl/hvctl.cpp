@@ -77,6 +77,7 @@ struct Options
     std::wstring WhenText;       // original expression, for display
     bool Cloak = false;          // hide the freeze gap from the target's RDTSC/RDTSCP
     unsigned RecheckMs = 250;    // poll RECHECK (move the VA trap after COW) every N ms; 0 = off
+    unsigned RecheckFailures = 5; // stop RECHECK polling after N failed calls in a row (0 = never); a success restarts the count
     bool KeepFrozen = false;     // (snapshot) stay frozen after the dump instead of auto-thawing
     bool TerminateAfter = false; // (snapshot/freeze) terminate the target after the clean thaw
     bool Handoff = false;        // (snapshot) after the dump, hand off to a debugger at the RIP
@@ -119,6 +120,12 @@ void PrintUsage()
         L"  --skip N           skip the first N matching hits before freezing (default 0)\n"
         L"  --cloak            hide the freeze gap from the target's RDTSC/RDTSCP (anti-timing).\n"
         L"                     RDTSC is intercepted guest-wide until 'hvctl cloak-off' or unload.\n"
+        L"  --recheck-ms N     while waiting, poll RECHECK every N ms: when the trapped page was\n"
+        L"                     copy-on-written (an in-place unpacker), move the execute trap to the\n"
+        L"                     page's new frame (default 250; 0 = off)\n"
+        L"  --recheck-failures N  stop RECHECK polling after N failed calls in a row (default 5;\n"
+        L"                     0 = never stop): the target's own unpacking makes single calls fail\n"
+        L"                     for a moment, which is not the target having exited\n"
         L"  --keep-frozen      (snapshot) stay frozen after the dump (thaw on Enter) instead of\n"
         L"                     auto-resuming; combine with --hold N to stay frozen N seconds.\n"
         L"  --terminate-after  after the snapshot and clean thaw, TERMINATE the target process\n"
@@ -393,6 +400,7 @@ int wmain(int argc, wchar_t** argv)
         else if (a == L"--offset" && next(&v)) { opt.Offset = ParseHex(v); opt.HaveOffset = true; }
         else if (a == L"--timeout" && next(&v)) { opt.TimeoutSec = static_cast<unsigned>(wcstoul(v, nullptr, 0)); }
         else if (a == L"--recheck-ms" && next(&v)) { opt.RecheckMs = static_cast<unsigned>(wcstoul(v, nullptr, 0)); }
+        else if (a == L"--recheck-failures" && next(&v)) { opt.RecheckFailures = static_cast<unsigned>(wcstoul(v, nullptr, 0)); }
         else if (a == L"--out" && next(&v)) { opt.OutDir = v; }
         else if (a == L"--prefix" && next(&v)) { opt.Prefix = v; }
         else if (a == L"--hold" && next(&v)) { opt.HoldSec = (int)wcstol(v, nullptr, 0); }
@@ -724,115 +732,162 @@ int wmain(int argc, wchar_t** argv)
         const DWORD deadline = GetTickCount() + opt.TimeoutSec * 1000;
         bool hit = false;
         DWORD nextRecheck = GetTickCount();
+        // RECHECK polling state. `recheckUsable` is false once the driver shows
+        // it has no RECHECK (an older driver), or polling was stopped after too
+        // many failures in a row. `recheckFailures` counts the consecutive
+        // failures; a success restarts it.
+        bool recheckUsable = (opt.RecheckMs != 0);
+        unsigned recheckFailures = 0;
+        // Take the state of a hit from wherever the hit was found: the loop,
+        // the last QUERY or the grace wait. Before, only the loop read the
+        // measured registers, so a hit found after it left them zero.
+        const auto absorb = [&](const HVSNAP_STATE& s, DWORD bytes) {
+            // Extended driver generations fill more of the state; `bytes` says
+            // how much actually fit. Every level degrades gracefully against
+            // an older driver (fields stay 0, provenance falls back):
+            // the v2 tier (segment bases..CR8) needs HVSNAP_STATE_V2_SIZE
+            // bytes back, the v3 tier (descriptor tables) the full struct.
+            if (bytes >= HVSNAP_STATE_V2_SIZE)
+            {
+                measuredFsBase = s.HitFsBase;
+                measuredGsBase = s.HitGsBase;
+                haveMeasuredBases = true;
+                measuredCr0 = s.HitCr0;
+                measuredCr2 = s.HitCr2;
+                measuredCr3 = s.HitCr3;
+                measuredCr4 = s.HitCr4;
+                measuredEfer = s.HitEfer;
+                haveMeasuredControl = true;
+                measuredDr6 = s.HitDr6;
+                measuredDr7 = s.HitDr7;
+                measuredStar = s.HitStar;
+                measuredLStar = s.HitLStar;
+                measuredCStar = s.HitCStar;
+                measuredSfMask = s.HitSfMask;
+                measuredKernelGsBase = s.HitKernelGsBase;
+                measuredSysenterCs = s.HitSysenterCs;
+                measuredSysenterEsp = s.HitSysenterEsp;
+                measuredSysenterEip = s.HitSysenterEip;
+                measuredCpl = s.HitCpl;
+                measuredGPat = s.HitGPat;
+                measuredDbgCtl = s.HitDbgCtl;
+                measuredTscGuest = s.HitTscGuest;
+                measuredTscAux = s.HitTscAux;
+                measuredCr8 = s.HitCr8;
+                haveMeasuredExtended = true;
+            }
+            if (bytes >= sizeof(s))
+            {
+                descriptorTables.present = true;
+                descriptorTables.gdtr_base = s.HitGdtrBase;
+                descriptorTables.idtr_base = s.HitIdtrBase;
+                descriptorTables.ldtr_base = s.HitLdtrBase;
+                descriptorTables.tr_base = s.HitTrBase;
+                descriptorTables.gdtr_limit = s.HitGdtrLimit;
+                descriptorTables.idtr_limit = s.HitIdtrLimit;
+                descriptorTables.ldtr_limit = s.HitLdtrLimit;
+                descriptorTables.tr_limit = s.HitTrLimit;
+                descriptorTables.ldtr_attrib = s.HitLdtrAttrib;
+                descriptorTables.tr_attrib = s.HitTrAttrib;
+                descriptorTables.ldtr_selector = s.HitLdtrSelector;
+                descriptorTables.tr_selector = s.HitTrSelector;
+            }
+        };
         while (GetTickCount() < deadline)
         {
             if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) &&
                 st.Hit != 0)
             {
                 hit = true;
-                // Extended driver generations fill more of st; ret says how
-                // much actually fit. Every level degrades gracefully against
-                // an older driver (fields stay 0, provenance falls back):
-                // the v2 tier (segment bases..CR8) needs HVSNAP_STATE_V2_SIZE
-                // bytes back, the v3 tier (descriptor tables) the full struct.
-                if (ret >= HVSNAP_STATE_V2_SIZE)
-                {
-                    measuredFsBase = st.HitFsBase;
-                    measuredGsBase = st.HitGsBase;
-                    haveMeasuredBases = true;
-                    measuredCr0 = st.HitCr0;
-                    measuredCr2 = st.HitCr2;
-                    measuredCr3 = st.HitCr3;
-                    measuredCr4 = st.HitCr4;
-                    measuredEfer = st.HitEfer;
-                    haveMeasuredControl = true;
-                    measuredDr6 = st.HitDr6;
-                    measuredDr7 = st.HitDr7;
-                    measuredStar = st.HitStar;
-                    measuredLStar = st.HitLStar;
-                    measuredCStar = st.HitCStar;
-                    measuredSfMask = st.HitSfMask;
-                    measuredKernelGsBase = st.HitKernelGsBase;
-                    measuredSysenterCs = st.HitSysenterCs;
-                    measuredSysenterEsp = st.HitSysenterEsp;
-                    measuredSysenterEip = st.HitSysenterEip;
-                    measuredCpl = st.HitCpl;
-                    measuredGPat = st.HitGPat;
-                    measuredDbgCtl = st.HitDbgCtl;
-                    measuredTscGuest = st.HitTscGuest;
-                    measuredTscAux = st.HitTscAux;
-                    measuredCr8 = st.HitCr8;
-                    haveMeasuredExtended = true;
-                }
-                if (ret >= sizeof(st))
-                {
-                    descriptorTables.present = true;
-                    descriptorTables.gdtr_base = st.HitGdtrBase;
-                    descriptorTables.idtr_base = st.HitIdtrBase;
-                    descriptorTables.ldtr_base = st.HitLdtrBase;
-                    descriptorTables.tr_base = st.HitTrBase;
-                    descriptorTables.gdtr_limit = st.HitGdtrLimit;
-                    descriptorTables.idtr_limit = st.HitIdtrLimit;
-                    descriptorTables.ldtr_limit = st.HitLdtrLimit;
-                    descriptorTables.tr_limit = st.HitTrLimit;
-                    descriptorTables.ldtr_attrib = st.HitLdtrAttrib;
-                    descriptorTables.tr_attrib = st.HitTrAttrib;
-                    descriptorTables.ldtr_selector = st.HitLdtrSelector;
-                    descriptorTables.tr_selector = st.HitTrSelector;
-                }
+                absorb(st, ret);
                 break;
             }
-            if (opt.RecheckMs != 0 && GetTickCount() >= nextRecheck)
+            if (recheckUsable && GetTickCount() >= nextRecheck)
             {
                 HVSNAP_RECHECK_REPLY rcp{};
                 // Review fix (8): surface RECHECK failures instead of
                 // silently reporting 'no hit' after a failed move.
-                // Review-2 fix (5): stop polling after the first failure
-                // (once the target exits the call errors every 250 ms).
+                // The target's own unpacking makes a call fail for a moment
+                // (error 998 while it changes page protections: seen on the
+                // machine on 2026-11-25, where stopping at the first failure
+                // lost a trap that the next poll moved, and the hit came).
+                // So polling stops only after RecheckFailures calls in a row.
                 if (!DeviceIoControl(dev, HVSNAP_IOCTL_RECHECK, nullptr, 0, &rcp, sizeof(rcp), &ret, nullptr))
                 {
-                    wprintf(L"[!] RECHECK failed (err %lu); the VA trap may be stale or disarmed. Polling stopped.\n",
-                            GetLastError());
-                    opt.RecheckMs = 0;
+                    const DWORD err = GetLastError();
+                    ++recheckFailures;
+                    if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)
+                    {
+                        wprintf(L"[i] this driver has no RECHECK (err %lu): the trap will not follow a copy-on-write.\n",
+                                err);
+                        recheckUsable = false;
+                    }
+                    else if (opt.RecheckFailures != 0 && recheckFailures >= opt.RecheckFailures)
+                    {
+                        wprintf(L"[!] RECHECK failed %u times in a row (last err %lu); the VA trap may be stale or disarmed. Polling stopped.\n",
+                                recheckFailures, err);
+                        recheckUsable = false;
+                    }
+                    else if (recheckFailures == 1 || recheckFailures % 16 == 0)
+                    {
+                        // the first failure of a run, then every 16th: a run of failures stays visible without a line per poll
+                        wprintf(L"[!] RECHECK failed (err %lu): %u in a row so far; polling goes on.\n",
+                                err, recheckFailures);
+                    }
                 }
-                else if (rcp.Changed != 0)
+                else
                 {
-                    wprintf(L"[*] RECHECK: moved the VA trap after a frame change (COW): old GPA 0x%llx -> new GPA 0x%llx\n",
-                            rcp.OldGpa, rcp.NewGpa);
+                    recheckFailures = 0;
+                    if (rcp.Changed != 0)
+                    {
+                        wprintf(L"[*] RECHECK: moved the VA trap after a frame change (COW): old GPA 0x%llx -> new GPA 0x%llx\n",
+                                rcp.OldGpa, rcp.NewGpa);
+                    }
                 }
-                if (opt.RecheckMs != 0)
+                if (recheckUsable)
                 {
                     nextRecheck = GetTickCount() + opt.RecheckMs;
                 }
             }
             Sleep(2);
         }
-        if (!hit && opt.RecheckMs != 0)
+        if (!hit)
         {
-            // Re-resolve once more before declaring no-hit: a COW that moved the
-            // frame between the last poll and the deadline is caught here.
+            // One more QUERY before declaring no-hit: a hit may have landed
+            // between the loop's last poll and its deadline. Always, whatever
+            // RECHECK is doing (this was skipped whenever RECHECK was off).
             HVSNAP_STATE probe{};
             if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &probe, sizeof(probe), &ret, nullptr) &&
                 probe.Hit != 0)
             {
                 st = probe;
                 hit = true;
+                absorb(st, ret);
             }
-            else
+        }
+        if (!hit && recheckUsable)
+        {
+            // Re-resolve once more before declaring no-hit: a COW that moved the
+            // frame between the last poll and the deadline is caught here.
+            HVSNAP_RECHECK_REPLY rcf{};
+            if (!DeviceIoControl(dev, HVSNAP_IOCTL_RECHECK, nullptr, 0, &rcf, sizeof(rcf), &ret, nullptr))
             {
-                HVSNAP_RECHECK_REPLY rcf{};
-                if (DeviceIoControl(dev, HVSNAP_IOCTL_RECHECK, nullptr, 0, &rcf, sizeof(rcf), &ret, nullptr) &&
-                    rcf.Changed != 0)
+                wprintf(L"[!] RECHECK (final) failed (err %lu)\n", GetLastError());
+            }
+            else if (rcf.Changed != 0)
+            {
+                wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
+                        rcf.OldGpa, rcf.NewGpa);
+                const DWORD graceDeadline = GetTickCount() + 1000;
+                while (GetTickCount() < graceDeadline)
                 {
-                    wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
-                            rcf.OldGpa, rcf.NewGpa);
-                    const DWORD graceDeadline = GetTickCount() + 1000;
-                    while (GetTickCount() < graceDeadline)
+                    if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) && st.Hit != 0)
                     {
-                        if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) && st.Hit != 0)
-                        { hit = true; break; }
-                        Sleep(2);
+                        hit = true;
+                        absorb(st, ret);
+                        break;
                     }
+                    Sleep(2);
                 }
             }
         }

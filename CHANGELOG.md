@@ -75,3 +75,52 @@ the table through one local.
 single 64-bit write is guaranteed by the language, not just by intent).
 (5) hvctl stops RECHECK polling after the first failure (a target that
 exits would otherwise print the error every 250 ms).
+
+## 2026-11-29 — RECHECK follow-ups (branch z/recheck-followups-20261129)
+
+**hvctl: polling no longer stops at the first failed RECHECK** (replaces
+(5) above). The on-machine regression of 2026-11-25 showed why: one
+RECHECK call failed with error 998 while the game unpacked, polling
+stopped, and the trap was lost; a retry hit. `--recheck-failures=N`
+(default 5, 0 = never) stops polling only after N failed calls in a row,
+and a success restarts the count. The first failure of a run and then
+every 16th are printed. A driver with no RECHECK (error 1 or 50) is
+recognised at the first poll and reported once.
+
+**hvctl: the last QUERY always runs.** The final QUERY before "Timed
+out with no hit" ran only while RECHECK was on, so with `--recheck-ms 0`
+(or after polling had stopped) a hit landing between the loop's last
+poll and its deadline was reported as no hit. It now always runs; the
+final RECHECK and its one-second grace wait run whenever RECHECK is
+still usable.
+
+**hvctl: every hit path takes the measured state.** Only the poll loop
+read the extended state (segment bases, control registers, descriptor
+tables); a hit found by the final QUERY or by the grace wait left those
+zero. All three paths now share one reader. Found by review of the
+three paths; not seen on the machine.
+
+**Driver: DISARM's PDE restore is one atomic 64-bit store**
+(`InterlockedExchange64`), like ARM and the two publications in
+RECHECK. No behavioural change.
+
+**Not changed, and why.** The #DB step-over handler re-reads
+`g_Target.SplitTable` and `g_Target.PtIndex` instead of a pair recorded
+at #NPF time. The leaf index is fixed by the trapped address's page
+within its 2 MB region, so a RECHECK move (same address, new frame)
+leaves it unchanged; and a move or a disarm releases the old split table
+only after a nested-TLB flush that has retired every in-flight handler.
+The re-read is sound as it stands (F's review had accepted it as
+non-blocking).
+
+**Also.** `--recheck-ms` was undocumented; it and `--recheck-failures`
+are in the usage text. The "Not yet done" list of 2026-11-25 is out of
+date: the on-machine regression passed that day (0x142b16d78 fired from
+launch after two RECHECK moves, the control 0x141d22151 fired at once,
+the driver was unloaded, the machine stayed stable). Stage B remains
+not started.
+
+**Verification.** Built: hvctl (its three warnings are the existing
+C4100s in snapshot.cpp) and the driver (/W4 /WX, 0 warnings). Not yet
+run on the machine: the driver change is one store; the hvctl changes
+want one regression run in an announced load window.
