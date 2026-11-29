@@ -429,6 +429,14 @@ int wmain(int argc, wchar_t** argv)
     int    rc = 1;
     LPVOID parkStub = nullptr;
     bool   armed = false;
+    // The target parked but no hit was read: cleanup must neither disarm nor
+    // free the park stub, or the parked thread executes freed memory (F).
+    bool   parkedNoHit = false;
+    // Why RECHECK polling stopped, for the timeout line (null: it did not).
+    const wchar_t* recheckStoppedBecause = nullptr;
+    // True only when polling stopped after failed calls: then, and only then,
+    // the trap may have been left on a frame nobody executes.
+    bool   recheckStalePossible = false;
     SIZE_T n = 0;
     DWORD  hitTid = 0;
     DWORD  pid = 0;
@@ -732,11 +740,14 @@ int wmain(int argc, wchar_t** argv)
         const DWORD deadline = GetTickCount() + opt.TimeoutSec * 1000;
         bool hit = false;
         DWORD nextRecheck = GetTickCount();
-        // RECHECK polling state. `recheckUsable` is false once the driver shows
-        // it has no RECHECK (an older driver), or polling was stopped after too
-        // many failures in a row. `recheckFailures` counts the consecutive
-        // failures; a success restarts it.
-        bool recheckUsable = (opt.RecheckMs != 0);
+        // RECHECK polling state. `recheckSupported` is false only when RECHECK
+        // cannot help at all: the driver has none (error 1), or the trap is not
+        // armed. `recheckUsable` is false once polling has stopped: for that,
+        // after too many failures in a row, or because the target is parked.
+        // `recheckFailures` counts the consecutive failures; a success
+        // restarts it.
+        bool recheckSupported = (opt.RecheckMs != 0);
+        bool recheckUsable = recheckSupported;
         unsigned recheckFailures = 0;
         // Take the state of a hit from wherever the hit was found: the loop,
         // the last QUERY or the grace wait. Before, only the loop read the
@@ -823,11 +834,24 @@ int wmain(int argc, wchar_t** argv)
                         // answer 2): error 50 is THIS driver refusing one frame.
                         wprintf(L"[i] this driver has no RECHECK (err %lu): the trap will not follow a copy-on-write.\n",
                                 err);
+                        recheckSupported = false;
+                        recheckStoppedBecause = L"the driver has no RECHECK";
                         recheckUsable = false;
                     }
                     else
                     {
-                        if (recheckFailures == 1 || recheckFailures % 16 == 0)
+                        // stop first, and print "goes on" only when it does go on
+                        // (with --recheck-failures 1 one failure used to say both)
+                        if (opt.RecheckFailures != 0 && recheckFailures >= opt.RecheckFailures)
+                        {
+                            wprintf(L"[!] RECHECK failed %u times in a row (last err %lu); the trap stays armed on its old frame, "
+                                    L"which may be a frame nobody executes. Polling stopped.\n",
+                                    recheckFailures, err);
+                            recheckStoppedBecause = L"too many failed calls in a row";
+                            recheckStalePossible = true;
+                            recheckUsable = false;
+                        }
+                        else if (recheckFailures == 1 || recheckFailures % 16 == 0)
                         {
                             // the first failure of a run, then every 16th: a run of failures stays visible without a line per poll
                             if (err == ERROR_NOT_SUPPORTED)
@@ -842,13 +866,6 @@ int wmain(int argc, wchar_t** argv)
                                         err, recheckFailures);
                             }
                         }
-                        if (opt.RecheckFailures != 0 && recheckFailures >= opt.RecheckFailures)
-                        {
-                            wprintf(L"[!] RECHECK failed %u times in a row (last err %lu); the trap stays armed on its old frame, "
-                                    L"which may be a frame nobody executes. Polling stopped.\n",
-                                    recheckFailures, err);
-                            recheckUsable = false;
-                        }
                     }
                 }
                 else
@@ -861,11 +878,14 @@ int wmain(int argc, wchar_t** argv)
                     if (rcp.State == HVSNAP_RECHECK_NOT_ARMED)
                     {
                         wprintf(L"[i] RECHECK: the trap is not armed, so there is nothing to follow. Polling stopped.\n");
+                        recheckSupported = false;
+                        recheckStoppedBecause = L"the trap is not armed";
                         recheckUsable = false;
                     }
                     else if (rcp.State == HVSNAP_RECHECK_PARKED)
                     {
                         wprintf(L"[i] RECHECK: the target is already parked.\n");
+                        recheckStoppedBecause = L"the target is parked";
                         recheckUsable = false;
                     }
                     else if (rcp.Changed != 0)
@@ -895,19 +915,31 @@ int wmain(int argc, wchar_t** argv)
                 absorb(st, ret);
             }
         }
-        if (!hit && recheckUsable)
+        if (!hit && recheckSupported)
         {
             // Re-resolve once more before declaring no-hit: a COW that moved the
-            // frame between the last poll and the deadline is caught here.
+            // frame between the last poll and the deadline is caught here. Run
+            // it even when polling has stopped: only "no RECHECK" and "not
+            // armed" make it pointless (F, re-review of 529cadf).
             HVSNAP_RECHECK_REPLY rcf{};
             if (!DeviceIoControl(dev, HVSNAP_IOCTL_RECHECK, nullptr, 0, &rcf, sizeof(rcf), &ret, nullptr))
             {
                 wprintf(L"[!] RECHECK (final) failed (err %lu)\n", GetLastError());
             }
-            else if (rcf.Changed != 0)
+            else if (rcf.Changed != 0 || rcf.State == HVSNAP_RECHECK_PARKED)
             {
-                wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
-                        rcf.OldGpa, rcf.NewGpa);
+                // A park that landed after the final QUERY must get its grace
+                // wait too: reported as no hit, cleanup would disarm and free
+                // the park stub under the parked thread, and crash the target.
+                if (rcf.State == HVSNAP_RECHECK_PARKED)
+                {
+                    wprintf(L"[*] RECHECK (final): the target has parked; reading the hit\n");
+                }
+                else
+                {
+                    wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
+                            rcf.OldGpa, rcf.NewGpa);
+                }
                 const DWORD graceDeadline = GetTickCount() + 1000;
                 while (GetTickCount() < graceDeadline)
                 {
@@ -919,6 +951,7 @@ int wmain(int argc, wchar_t** argv)
                     }
                     Sleep(2);
                 }
+                parkedNoHit = (rcf.State == HVSNAP_RECHECK_PARKED && !hit);
             }
         }
         if (!hit)
@@ -926,11 +959,12 @@ int wmain(int argc, wchar_t** argv)
             HVSNAP_STATE last{};
             DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &last, sizeof(last), &ret, nullptr);
             wprintf(L"[!] Timed out with no hit");
-            if (opt.RecheckMs != 0 && !recheckUsable)
+            if (recheckStoppedBecause != nullptr)
             {
-                // say so: a trap left behind by stopped polling is the one
+                // say why: a trap left behind by failed polling is the one
                 // reason a reached RIP gives no hit
-                wprintf(L" (RECHECK polling had stopped, so the trap may have stayed on an old frame)");
+                wprintf(L" (RECHECK polling had stopped: %ls%ls)", recheckStoppedBecause,
+                        recheckStalePossible ? L", so the trap may have stayed on an old frame" : L"");
             }
             else if (opt.RecheckMs == 0)
             {
@@ -1135,17 +1169,25 @@ int wmain(int argc, wchar_t** argv)
     }
 
 cleanup:
-    if (armed)
+    if (parkedNoHit)
+    {
+        // The target is parked on the park stub. Disarming would free that
+        // stub under the parked thread. Leave the trap armed and say so.
+        wprintf(L"[!] The target is parked and no hit was read: the trap is left armed and the park stub left in place, "
+                L"so that nothing is freed under the parked thread. Disarm, or unload the driver, only after the target has exited.\n");
+    }
+    if (armed && !parkedNoHit)
     {
         DWORD ret = 0;
         DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr);
     }
-    if (parkStub != nullptr && proc != nullptr) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
+    if (parkStub != nullptr && proc != nullptr && !parkedNoHit) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
     // If we launched the target and never reached a clean thaw (rc != 0), don't
     // leave a suspended/half-initialized process behind -- kill it.
     if (launched && rc != 0 && proc != nullptr)
     {
-        wprintf(L"[!] Terminating launched target (setup failed before freeze).\n");
+        wprintf(parkedNoHit ? L"[!] Terminating launched target (parked, no hit read).\n"
+                            : L"[!] Terminating launched target (setup failed before freeze).\n");
         TerminateProcess(proc, 1);
     }
     if (hLaunchThread != nullptr) { CloseHandle(hLaunchThread); }

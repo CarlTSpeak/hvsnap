@@ -567,6 +567,20 @@ typedef struct _HVSNAP_STEP_STATE
 static HVSNAP_STEP_STATE g_StepState[HVSNAP_MAX_PROCESSORS];
 
 //
+// The rule the #NPF and #DB handlers and the table's lifetime rest on (F,
+// review of 529cadf): GIF stays 0 for the whole of every #NPF/#DB handler.
+// The x64.asm loop (vmload/vmrun/vmsave/call SvHandleVmExit) has no STGI;
+// the only __svm_stgi is on the devirtualize ExitVm path, after _disable().
+// With GIF 0, IF, sti and CR8 writes do not matter, and INTR is not
+// intercepted, so a core takes the flush IPI (KeIpiGenericCall) only back
+// in guest mode, after its handler has returned; and nothing waits or loops
+// between a handler's read of the table and its write. So when the flush
+// returns, no core is inside a handler that read the old table pointer, and
+// RECHECK and DISARM may free an old split table after a flush. Any change
+// that adds STGI, a wait, or a loop to the #NPF/#DB paths breaks this.
+//
+
+//
 // Per-CPU VMMCALL request slot (set by the guest just before SvVmmcall).
 //
 static volatile LONG g_VmmcallReq[HVSNAP_MAX_PROCESSORS];
@@ -1161,8 +1175,9 @@ SvHandleNestedPageFault (
         PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
             InterlockedCompareExchangePointer(
                 reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
-        const UINT64 targetFrame = g_Target.TargetGpa >> PAGE_SHIFT;
-        const ULONG leaf = g_Target.PtIndex;
+        const UINT64 targetFrame =
+            ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
+        const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
 
         if ((table == nullptr) || (table->Entries[leaf].Fields.PageFrameNumber != targetFrame))
         {

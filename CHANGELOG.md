@@ -118,15 +118,19 @@ would write into the freed old table.
 
 **Review follow-ups (F's kernel-safety review of e039a64: safe to load for
 a test, no blocking finding, no regression).**
-- Driver (a): the #NPF and #DB handlers read the split table once and
-  touch it only through an entry whose frame is the target page's;
-  RECHECK publishes the table last, in one locked store, after
-  `TargetGpa` and `PtIndex`. A mixed pair is then always an old table
-  under a new target, and it fails the frame test: the #NPF handler lets
-  the instruction fault again, the #DB handler leaves NX alone (the leaf
-  that replaced it was published with NX set). Before, a compiler reorder
-  could pair the new table with the old index and put NX on an unrelated
-  leaf, which the #NPF handler refuses, and bugchecks on.
+- Driver (a): the #NPF and #DB handlers read the split table once (a
+  locked read) and touch it only through an entry whose frame is the target
+  page's; TargetGpa and PtIndex are read after it, with acquire reads.
+  RECHECK publishes the table last, in one locked store, after `TargetGpa`
+  and `PtIndex` (plain stores, a barrier, the locked publish; MSVC treats
+  the Interlocked intrinsics as compiler barriers). What rules out a new
+  table under an old pair is that publish order, with the reader's locked
+  read first. The frame test itself rejects only a pair that disagrees with
+  the table it was read with: a same-region old table under a new pair
+  passes it and is written into, which is harmless because that table is
+  retired (see the next bullet). Before, a compiler reorder could pair the
+  new table with the old index and put NX on an unrelated leaf, which the
+  #NPF handler refuses, and bugchecks on.
 - Driver (b): DISARM keeps a second nested-TLB flush between clearing
   `NptArmed` and freeing the table, as RECHECK does: a #DB that passed
   the armed check just before the exchange is through before the table
@@ -148,14 +152,36 @@ a test, no blocking finding, no regression).**
   old frame). A success after failures prints a line. "Not armed" and
   "already parked" replies print a line and stop the polling. "Timed out
   with no hit" says when polling had stopped, or was off.
-- Not changed, a question for F: the flush is `KeIpiGenericCall`, which
-  guarantees that every core runs the routine, not that no core is
-  mid-handler afterwards (a core inside a handler with interrupts enabled
-  takes the IPI inside it). So "the flush retires every in-flight handler"
-  holds only if no handler is stalled between its read of the table and
-  its write for the length of a flush and a free. Seen as remote, not as
-  zero. The fix, if F wants one, is to defer the free of an old table
-  until no core is inside a handler that began before the publication.
+- Answered by F (re-review of 529cadf): the flush is `KeIpiGenericCall`,
+  and it does retire every handler. GIF stays 0 for the whole of a #NPF or
+  #DB handler (the loop in x64.asm has no STGI), INTR is not intercepted,
+  and nothing waits or loops between a handler's read of the table and its
+  write, so a core takes the flush IPI only back in guest mode, after its
+  handler has returned. Free-after-flush in RECHECK and DISARM is sound.
+  The rule is written above `g_StepState` in hvsnap.cpp, so that a change
+  adding STGI, a wait or a loop to those paths cannot break it silently.
+
+**Re-review follow-ups (F on 529cadf: safe to load for a test, no blocking
+finding, no regression).**
+- hvctl: the final RECHECK runs whenever RECHECK can help (not only while
+  polling was still on), and waits for the hit on "parked" as well as on
+  "moved". A park landing after the final QUERY used to be reported as no
+  hit, and cleanup then disarmed and freed the park stub under the parked
+  thread. If the target is parked and still no hit is read, cleanup now
+  leaves the trap armed and the stub in place, and says so.
+- hvctl: one failure no longer prints both "polling goes on" and "Polling
+  stopped" (`--recheck-failures 1`, or a multiple of 16). The timeout line
+  says why polling stopped, and blames an old frame only after failed calls.
+- Driver: TargetGpa and PtIndex are acquire reads, taken after the locked
+  read of the table. The scope of the frame test is as stated under (a)
+  above. The rule that makes free-after-flush sound (GIF 0 for the whole of
+  a handler, no STGI, no waiting on the #NPF/#DB paths) is written above
+  `g_StepState`.
+- Left on F's list, not done: a park racing in after the resolve reports
+  State 0 instead of PARKED (harmless); a stale `Stepping` flag keeps that
+  step's `GuestTfWasSet` (target only); ARM, DISARM and RECHECK are not
+  serialized against each other (older than this PR; a mutex around the
+  three IOCTLs would close it).
 
 **Also.** `--recheck-ms` was undocumented; it and `--recheck-failures`
 are in the usage text. The "Not yet done" list of 2026-11-25 is out of
