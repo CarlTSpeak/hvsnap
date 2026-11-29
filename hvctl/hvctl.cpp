@@ -433,6 +433,9 @@ int wmain(int argc, wchar_t** argv)
     // without a snapshot (disarm first, then the parked thread moved off the
     // stub and resumed). Set in the wait loop, read by the timeout line.
     bool   releasedWithoutHit = false;
+    // A parked thread could not be moved off the park stub: the stub is target
+    // memory, so it is left alone and dies with the process.
+    bool   keepParkStub = false;
     // Why RECHECK polling stopped, for the timeout line (null: it did not).
     const wchar_t* recheckStoppedBecause = nullptr;
     // True only when polling stopped after failed calls: then, and only then,
@@ -700,8 +703,14 @@ int wmain(int argc, wchar_t** argv)
         wprintf(L"\n[*] Stopping trace (disarm + final drain)...\n");
         {
             DWORD r2 = 0;
-            DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &r2, nullptr);
-            armed = false;
+            if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &r2, nullptr))
+            {
+                armed = false;
+            }
+            else
+            {
+                wprintf(L"[!] DISARM failed (err %lu); cleanup will try again.\n", GetLastError());
+            }
         }
         for (;;)
         {
@@ -972,6 +981,15 @@ int wmain(int argc, wchar_t** argv)
                     //
                     wprintf(L"[!] The target parked, but its hit record was not read in %lu ms. "
                             L"Releasing it without a snapshot.\n", graceMs);
+                    unsigned long long expected = 0;
+                    {
+                        HVSNAP_STATE ps{};
+                        DWORD pr = 0;
+                        if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &ps, sizeof(ps), &pr, nullptr))
+                        {
+                            expected = ps.ParkedCount;
+                        }
+                    }
                     DWORD dr = 0;
                     if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &dr, nullptr))
                     {
@@ -979,30 +997,48 @@ int wmain(int argc, wchar_t** argv)
                     }
                     else
                     {
-                        wprintf(L"[!] DISARM failed (err %lu); the parked thread is left alone.\n", GetLastError());
+                        wprintf(L"[!] DISARM failed (err %lu): the driver still holds its lock on the target's page. "
+                                L"The parked thread is left alone; unload the driver while the target is still alive.\n",
+                                GetLastError());
                     }
                     if (!armed)
                     {
+                        // Each thread in turn: suspend, read, move if it sits on the stub,
+                        // resume. A context read from a running thread is not trustworthy.
                         const unsigned long long stubVa = reinterpret_cast<unsigned long long>(parkStub);
-                        size_t fixed = 0;
+                        size_t moved = 0;
+                        size_t failed = 0;
                         for (DWORD tid : EnumThreadIds(pid))
                         {
                             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
                                                    FALSE, tid);
-                            if (th == nullptr) { continue; }
+                            if (th == nullptr) { ++failed; continue; }
+                            if (SuspendThread(th) == (DWORD)-1) { ++failed; CloseHandle(th); continue; }
                             alignas(16) CONTEXT ctx{};
                             ctx.ContextFlags = CONTEXT_CONTROL;
-                            if (GetThreadContext(th, &ctx) && ctx.Rip == stubVa)
+                            bool onStub = false;
+                            if (GetThreadContext(th, &ctx)) { onStub = (ctx.Rip == stubVa); }
+                            if (onStub)
                             {
                                 ctx.Rip = rip;
-                                if (SetThreadContext(th, &ctx)) { ++fixed; }
+                                if (SetThreadContext(th, &ctx)) { ++moved; } else { ++failed; }
                             }
                             ResumeThread(th);
                             CloseHandle(th);
                         }
-                        wprintf(L"[+] Released: moved %zu parked thread(s) off the park stub and resumed the threads.\n", fixed);
+                        wprintf(L"[+] Released: moved %zu parked thread(s) off the park stub (the driver counted %llu); "
+                                L"resumed the threads.\n", moved, expected);
+                        if (moved != expected || failed != 0)
+                        {
+                            // A thread may still be on the stub: it stays, and dies with the process.
+                            keepParkStub = true;
+                            wprintf(L"[!] Not every parked thread could be moved: the park stub is left in place.\n");
+                        }
                         releasedWithoutHit = true;
                         rc = 2;
+                        // Straight to cleanup: no hit was read, so there is nothing to freeze
+                        // or thaw (J's regression caught the fall-through into the hit path).
+                        goto cleanup;
                     }
                 }
             }
@@ -1082,8 +1118,14 @@ int wmain(int argc, wchar_t** argv)
             const unsigned long long stubVa = reinterpret_cast<unsigned long long>(parkStub);
             {
                 DWORD ret = 0;
-                DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr);
-                armed = false;
+                if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
+                {
+                    armed = false;
+                }
+                else
+                {
+                    wprintf(L"[!] DISARM failed (err %lu); cleanup will try again.\n", GetLastError());
+                }
             }
             for (DWORD tid : EnumThreadIds(pid))
             {
@@ -1206,7 +1248,7 @@ int wmain(int argc, wchar_t** argv)
     }
 
     // --- optional termination after a clean thaw (--terminate-after) ---
-    if (opt.TerminateAfter && proc != nullptr)
+    if (opt.TerminateAfter && proc != nullptr && !armed)
     {
         // The target is fully resumed at this point (trap disarmed, threads
         // fixed/resumed), so TerminateProcess is deliverable. Give it a brief
@@ -1244,11 +1286,15 @@ cleanup:
         else
         {
             wprintf(L"[!] DISARM failed (err %lu): the driver still holds its lock on the target's page. "
-                    L"The target is not terminated and the park stub is not freed; disarm, or unload the driver, "
-                    L"only after the target has exited.\n", GetLastError());
+                    L"The target is not terminated and the park stub is not freed; unload the driver while "
+                    L"the target is still alive.\n", GetLastError());
         }
     }
-    if (!armed && parkStub != nullptr && proc != nullptr) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
+    if (!armed && parkStub != nullptr && proc != nullptr && !keepParkStub) { VirtualFreeEx(proc, parkStub, 0, MEM_RELEASE); }
+    if (keepParkStub)
+    {
+        wprintf(L"[!] The park stub is left in the target; it dies with the process.\n");
+    }
     // If we launched the target and never reached a clean thaw (rc != 0), don't
     // leave a suspended/half-initialized process behind -- kill it.
     if (launched && rc != 0 && proc != nullptr && !armed)

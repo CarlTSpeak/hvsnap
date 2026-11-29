@@ -1273,8 +1273,9 @@ SvHandleDebugException (
             PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
                 InterlockedCompareExchangePointer(
                     reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
-            const UINT64 targetFrame = g_Target.TargetGpa >> PAGE_SHIFT;
-            const ULONG leaf = g_Target.PtIndex;
+            const UINT64 targetFrame =
+                ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
+            const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
 
             if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
             {
@@ -3881,6 +3882,10 @@ SvDispatchDeviceControl (
         break;
 
     case HVSNAP_IOCTL_DISARM:
+        // Idempotent, and with no failure path once the request has reached the
+        // driver: "not armed" is a success too. What hvctl's check of the
+        // result catches is the request not arriving (the device gone), not a
+        // disarm the driver declined to do.
         SvDisarmNptTrap();
         status = STATUS_SUCCESS;
         break;

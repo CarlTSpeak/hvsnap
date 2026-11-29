@@ -195,6 +195,48 @@ finding, no regression).**
   serialized against each other (older than this PR; a mutex around the
   three IOCTLs would close it).
 
+**Round 3 (F on bc2f2cd): not yet, for one blocking item that is older
+than this PR and is in the PR 6 driver too.** The target can exit while
+the trap's page lock is held, and hvctl cannot prevent it: the lock is
+taken in the target's context (ARM, RECHECK); only DISARM or unload
+releases it; the driver has no process-exit callback and no
+IRP_MJ_CLEANUP; hvctl has no console control handler. It happens when the
+target exits, crashes or is killed while armed (a step-over fault
+included), or when hvctl is killed, interrupted at the Enter prompts, or
+loses its console, so that cleanup never runs. Whether that bugchecks
+with PROCESS_HAS_LOCKED_PAGES was not settled by reading. The 2026-11-25
+window report does not settle it either: the first run moved the trap
+once, stopped polling on error 998, timed out with no hit, and no game
+process remained, but whether the game had left by itself before hvctl's
+cleanup was not recorded and that run's console log was not kept. The
+durable fix is driver-side and is not written: disarm from a
+process-exit callback for the target (PsSetCreateProcessNotifyRoutineEx),
+which makes DISARM concurrent with RECHECK and so needs the
+ARM/DISARM/RECHECK mutex; optionally disarm in IRP_MJ_CLEANUP when the
+controller's handle closes, and a console control handler in hvctl.
+F also raised the alternative of dropping the pin, now that RECHECK
+follows frame changes.
+
+**Round 3, non-blocking, done.**
+- The release path goes straight to cleanup after the release. It fell
+  through into the hit path: the target was frozen a second time, the exit
+  code was 0 instead of 2, and a launched target was left running (J's
+  regression: 11 failing checks, one cause).
+- The release path suspends each thread, reads and sets its context, and
+  resumes it; the park stub is kept unless as many threads were moved off
+  it as the driver counted parked.
+- The DISARM-failure lines say to unload the driver while the target is
+  still alive (they said to wait for the target to exit, which
+  contradicts the premise).
+- Trace mode and the debugger hand-off check DISARM's result and keep
+  `armed` on failure; `--terminate-after` terminates only when the trap is
+  not armed.
+- The #DB handler reads TargetGpa and PtIndex with acquire reads too (only
+  the #NPF handler had them; the changelog had said both).
+- Said in the driver: the DISARM IOCTL is idempotent and has no failure
+  path once the request has reached it, so hvctl's check of its result
+  catches the request not arriving, not a disarm the driver declined.
+
 **Also.** `--recheck-ms` was undocumented; it and `--recheck-failures`
 are in the usage text. The "Not yet done" list of 2026-11-25 is out of
 date: the on-machine regression passed that day (0x142b16d78 fired from
