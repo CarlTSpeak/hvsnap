@@ -324,3 +324,55 @@ Not signed, not loaded, not run. The driver that was in x64/Release at
 16:04 predates e039a64 and pin-current is from 25 Nov: whatever is loaded
 must be rebuilt and signed from the branch head after F re-reviews these
 changes.
+
+**Round 4 (F on 2c876f2): safe to load for a test, no blocking findings in the
+new code. Conditions and follow-ups, in this commit.**
+- (C) hvctl: the console handler was never live. `SetConsoleCtrlHandler(Console
+  ControlHandler, FALSE)` REMOVES a handler; FALSE never registered one. J's
+  regression on 2c876f2: 26 of 221 checks failing, one cause; with TRUE, all
+  221 pass. Now TRUE, the result checked and a failure printed. The globals
+  are set before the handler is registered (the comment had said "registered
+  last" of a handler that was registered first). The handler runs on a thread
+  of its own: it now holds a critical section for its whole release, cleanup
+  holds the same one from its first use of the handles to the last close, and
+  the handler clears the globals once it has acted, so a later event or a
+  cleanup arriving after it sends no IOCTL and touches no handle.
+- The covers, said correctly (the earlier "four covers, any one of them
+  sufficient" was wrong). A target that exits while hvctl is alive is covered
+  by the driver's process-exit callback only. hvctl dying without its cleanup
+  is covered by IRP_MJ_CLEANUP on its last handle. Neither moves a parked
+  thread or ends a launched target: only the console handler does, and only
+  for an interrupt hvctl sees.
+- Non-blocking, driver. (1) Unload: the guarantee is the unregister's own
+  waiting, a Windows premise; the flag and the count are a weaker second
+  line (said above and in the code). (2) Every process exit on the machine
+  now takes `g_TargetMutex`. Its holders are bounded, but a target whose
+  pages sit on a slow or hung network share can stall every process exit
+  until that I/O completes. (3) Exit records: the ring is 256 exits, not 32,
+  and the count is ULONG; said in the code that a wall clock stepping
+  BACKWARDS between a process's creation and its exit fails OPEN, and that
+  the ring can drop the record. (4) TRACE_DRAIN and TRACE_STOP take the
+  mutex like every other user of the ring, which cleanup and unload free
+  (`SvTraceDrain` now runs at APC_LEVEL; it touches non-paged memory only).
+  (5) Cloak (`--cloak` only): the gating CR3 is cleared when the armed
+  target exits, so a reused page-directory frame does not read the reduced
+  TSC.
+- (A) Power-state callback (older bug, the reason for F's condition "sleep
+  and hibernate disabled for the load window"). On leaving S0 it devirtualized
+  with the trap armed, so a later exit, close or unload disarmed against a
+  freed split table, and its flush faulted with virtualization off. Now, on
+  leaving S0, the trap is disarmed and the ring is stopped under the mutex
+  first. Guarded by `KeGetCurrentIrql() <= APC_LEVEL`. The resume branch of
+  the same callback already relies on running at APC_LEVEL or below
+  (`SvVirtualizeAllProcessors` is annotated for APC_LEVEL at most), but
+  nothing in this repo shows the IRQL the power manager calls it at, and
+  acquiring a fast mutex from above APC_LEVEL would corrupt the IRQL; above
+  it, the old behaviour stands. Not exercised:
+  no machine has slept or resumed with this driver loaded.
+  The condition for the window stays until this has been reviewed and run.
+
+**Not verified.** Built only (driver /W4 /WX, 0 warnings; hvctl with its
+three existing C4100s). Not signed, not loaded, not run. J's 221 checks were
+run on 2c876f2 with the one word changed locally, not on this commit: the
+critical section changes what the handler does around cleanup and wants that
+regression again on this head.

@@ -569,9 +569,19 @@ static volatile LONG g_OpenFileObjects = 0;
 // after the target's creation time belongs to this instance, because a PID is
 // reused only after the earlier process is gone, so an earlier instance's
 // exit time is before this one's creation time. Both are system time.
+//
+// Two limits of that (F's review of 2c876f2, round 4). A wall clock that
+// steps BACKWARDS between a process's creation and its exit dates the exit
+// before the creation, so ARM takes the record for an earlier instance's and
+// goes ahead: that fails OPEN. (A step backwards between an exit and a later
+// process's creation with the same PID fails closed: ARM refuses a live
+// target.) And the ring holds the last HVSNAP_EXIT_RECORDS exits only: more
+// exits than that between the target's exit and ARM's check, and its record
+// is gone.
+//
 // Guarded by g_TargetMutex: the callback writes, ARM reads.
 //
-#define HVSNAP_EXIT_RECORDS 32
+#define HVSNAP_EXIT_RECORDS 256
 
 typedef struct _HVSNAP_EXIT_RECORD
 {
@@ -580,7 +590,7 @@ typedef struct _HVSNAP_EXIT_RECORD
 } HVSNAP_EXIT_RECORD;
 
 static HVSNAP_EXIT_RECORD g_ExitRecords[HVSNAP_EXIT_RECORDS];
-static LONG g_ExitRecordCount = 0;
+static ULONG g_ExitRecordCount = 0;      // wrapped past 2^32 exits: the ring index still lands right
 
 //
 // ARM calls this with g_TargetMutex held, before anything is locked.
@@ -592,11 +602,14 @@ SvProcessExitSeenAfter (
     _In_ LARGE_INTEGER CreationTime
     )
 {
-    LONG index;
-    LONG oldest;
+    ULONG index;
+    ULONG oldest;
 
-    oldest = g_ExitRecordCount - HVSNAP_EXIT_RECORDS;
-    if (oldest < 0)
+    if (g_ExitRecordCount > HVSNAP_EXIT_RECORDS)
+    {
+        oldest = g_ExitRecordCount - HVSNAP_EXIT_RECORDS;
+    }
+    else
     {
         oldest = 0;
     }
@@ -605,7 +618,8 @@ SvProcessExitSeenAfter (
     // target's creation, this instance has exited; before it, the record is
     // an earlier instance's and so is every older one.
     //
-    for (index = g_ExitRecordCount - 1; index >= oldest; --index)
+    index = g_ExitRecordCount;
+    while (index-- > oldest)
     {
         const HVSNAP_EXIT_RECORD* record = &g_ExitRecords[index % HVSNAP_EXIT_RECORDS];
         if (record->Pid != Pid)
@@ -2396,7 +2410,9 @@ SvTraceStart (
                     SvTraceCapture). A best-effort cross-core sync is issued here
                     too. Idempotent.
  */
-// Called with g_TargetMutex held (APC_LEVEL) from IRP_MJ_CLEANUP.
+// Called with g_TargetMutex held (APC_LEVEL): from IRP_MJ_CLEANUP, from the
+// TRACE_STOP IOCTL, from the power-state callback, and (after every other
+// user is gone) from DriverUnload.
 _IRQL_requires_max_(APC_LEVEL)
 static
 VOID
@@ -2424,12 +2440,15 @@ SvTraceStop (
     @details        Fills an HVSNAP_DRAIN_HEADER then as many complete records as
                     fit. On ring overrun (producer lapped the consumer) it resyncs
                     to the oldest still-present record and accounts the loss. Runs
-                    at PASSIVE from the TRACE_DRAIN IOCTL (OutBuf is the buffered
-                    system copy).
+                    from the TRACE_DRAIN IOCTL with g_TargetMutex held, so at
+                    APC_LEVEL: serialized with IRP_MJ_CLEANUP, the power-state
+                    callback and unload, which free the ring (F's review of
+                    2c876f2, round 4). It touches non-paged memory only: the
+                    ring and OutBuf, the buffered system copy.
 
     @result         STATUS_SUCCESS (or STATUS_BUFFER_TOO_SMALL).
  */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+_IRQL_requires_max_(APC_LEVEL)
 static
 NTSTATUS
 SvTraceDrain (
@@ -3960,6 +3979,13 @@ SvProcessNotifyCallback (
         PsGetProcessId(g_Target.TargetProcess) == ProcessId)
     {
         SvDisarmNptTrap();
+        //
+        // TSC cloak (--cloak only, older): the gate compares the faulting CR3
+        // with the target's. That is a dead process's now, its page-directory
+        // frame can be reused, and the next owner would read the reduced TSC.
+        // One plain store; the gate reads it unlocked (F's review, round 4).
+        //
+        g_Target.TargetCr3 = 0;
         SvDebugPrint("target pid 0x%p exited: trap disarmed from the exit callback\n",
                      reinterpret_cast<PVOID>(ProcessId));
     }
@@ -4159,11 +4185,17 @@ SvDispatchDeviceControl (
         break;
 
     case HVSNAP_IOCTL_TRACE_DRAIN:
+        // Under g_TargetMutex, like every other user of the ring: cleanup
+        // of the last handle, the power-state callback and unload free it.
+        ExAcquireFastMutex(&g_TargetMutex);
         status = SvTraceDrain(Irp->AssociatedIrp.SystemBuffer, outLength, &information);
+        ExReleaseFastMutex(&g_TargetMutex);
         break;
 
     case HVSNAP_IOCTL_TRACE_STOP:
+        ExAcquireFastMutex(&g_TargetMutex);
         SvTraceStop();
+        ExReleaseFastMutex(&g_TargetMutex);
         status = STATUS_SUCCESS;
         break;
 
@@ -4480,10 +4512,14 @@ SvDriverUnload (
     //
     // The process-exit callback comes out FIRST, before anything it could
     // touch is torn down: a callback left registered after unload is a
-    // guaranteed bugcheck (F's review of PR 7, round 3). The flag drops
-    // first so a late invocation does nothing; then the callback is
-    // unregistered and the result checked; then a bounded wait for any
-    // invocation still inside the driver.
+    // guaranteed bugcheck (F's review of PR 7, round 3). What makes it safe
+    // is the unregister itself: removing a plain process-notify routine does
+    // not return while an invocation of it is running (a Windows premise,
+    // not shown by anything in this driver). The flag and the count are a
+    // second line and are weaker than they look: the flag drops first so a
+    // late invocation does nothing, and the count is waited for, bounded to
+    // 100 ms; code in the callback before its increment or after its
+    // decrement is not covered by the count (F's review, round 4).
     //
     InterlockedExchange(&g_ProcessNotifyRegistered, 0);
     notifyStatus = PsSetCreateProcessNotifyRoutine(SvProcessNotifyCallback, TRUE);
@@ -4599,6 +4635,25 @@ SvPowerCallbackRoutine (
         // The system is about to exit system power state S0. De-virtualize all
         // processors.
         //
+        // The NPT goes with virtualization, so an armed trap is disarmed
+        // first: restored PDE, flush, unlocked, dereferenced while the
+        // flush still has a hypervisor to call. Left armed, a later exit,
+        // close or unload would disarm against a freed split table, and its
+        // flush would fault with virtualization off (F's review, round 4).
+        // The trace ring is stopped for the same reason. The mutex is legal
+        // here only if this callback runs at PASSIVE_LEVEL or APC_LEVEL. The
+        // resume branch already relies on that (SvVirtualizeAllProcessors is
+        // for APC_LEVEL at most); nothing in this driver shows the IRQL, so
+        // the guard leaves the old behaviour rather than corrupt an IRQL
+        // above it.
+        //
+        if (KeGetCurrentIrql() <= APC_LEVEL)
+        {
+            ExAcquireFastMutex(&g_TargetMutex);
+            SvDisarmNptTrap();
+            SvTraceStop();
+            ExReleaseFastMutex(&g_TargetMutex);
+        }
         SvDevirtualizeAllProcessors();
     }
 

@@ -281,9 +281,19 @@ std::vector<DWORD> EnumThreadIds(DWORD pid)
 // page lock is charged to the target: left armed, it is the one thing in this
 // tool that can bugcheck the host (F's review of PR 7, round 3). The handler
 // disarms first, by IOCTL, then releases the target as the release path does.
-// The driver disarms again when this process's last handle closes (its
-// IRP_MJ_CLEANUP): two covers, either one sufficient.
 //
+// What each cover is for (F's review of 2c876f2, round 4). A target that exits
+// while hvctl is alive is covered by the driver's process-exit callback only.
+// hvctl dying without its cleanup is covered by the driver's IRP_MJ_CLEANUP on
+// its last handle. Neither of those moves a parked thread or ends a launched
+// target: only this handler does, and only for an interrupt hvctl sees.
+//
+// The handler runs on a thread of its own. It acts on the same handles cleanup
+// closes and the same stub cleanup frees, so both hold g_CtrlLock for as long
+// as they use them, and the handler clears the globals once it has acted.
+//
+static CRITICAL_SECTION g_CtrlLock;
+static bool g_CtrlLockReady = false;    // the lock is initialized and may be taken
 static HANDLE g_CtrlDevice = INVALID_HANDLE_VALUE;
 static HANDLE g_CtrlProcess = nullptr;
 static DWORD g_CtrlPid = 0;
@@ -294,12 +304,15 @@ static bool g_CtrlLaunched = false;
 static void ReleaseTargetForInterrupt()
 {
     DWORD r = 0;
+    if (!g_CtrlLockReady) { return; }
+    EnterCriticalSection(&g_CtrlLock);
     wprintf(L"\n[!] Interrupted: disarming.\n");
     if (g_CtrlDevice != INVALID_HANDLE_VALUE &&
         !DeviceIoControl(g_CtrlDevice, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &r, nullptr))
     {
         wprintf(L"[!] DISARM failed (err %lu): the driver may still hold its lock on the target's page. "
                 L"The target is left alone; unload the driver while the target is still alive.\n", GetLastError());
+        LeaveCriticalSection(&g_CtrlLock);
         return;
     }
     if (g_CtrlProcess != nullptr)
@@ -339,6 +352,12 @@ static void ReleaseTargetForInterrupt()
         wprintf(L"[!] Terminating launched target (interrupted).\n");
         TerminateProcess(g_CtrlProcess, 1);
     }
+    // Acted on. A second event, or cleanup arriving after this, has nothing
+    // left to do and sends no IOCTL.
+    g_CtrlDevice = INVALID_HANDLE_VALUE;
+    g_CtrlProcess = nullptr;
+    g_CtrlParkStub = 0;
+    LeaveCriticalSection(&g_CtrlLock);
 }
 
 static BOOL WINAPI ConsoleControlHandler(DWORD type)
@@ -650,15 +669,27 @@ int wmain(int argc, wchar_t** argv)
                 reinterpret_cast<unsigned long long>(parkStub));
     }
 
-    // From here on an interrupt has a target to release: the console control
-    // handler is registered last so it never runs with these half set.
-    SetConsoleCtrlHandler(ConsoleControlHandler, FALSE);
+    // From here on an interrupt has a target to release. The globals first,
+    // the handler last, so it never runs with them half set. The second
+    // argument ADDS a handler: FALSE removes one, which left the handler never
+    // live in 2c876f2 (J's regression; F's review, round 4).
+    if (!g_CtrlLockReady)
+    {
+        InitializeCriticalSection(&g_CtrlLock);
+        g_CtrlLockReady = true;
+    }
     g_CtrlDevice = dev;
     g_CtrlProcess = proc;
     g_CtrlPid = pid;
     g_CtrlRip = rip;
     g_CtrlParkStub = reinterpret_cast<unsigned long long>(parkStub);
     g_CtrlLaunched = launched;
+    if (!SetConsoleCtrlHandler(ConsoleControlHandler, TRUE))
+    {
+        wprintf(L"[!] SetConsoleCtrlHandler failed (err %lu): an interrupt will end hvctl without "
+                L"moving parked threads off the stub. The driver still disarms when hvctl's last "
+                L"handle closes.\n", GetLastError());
+    }
 
     // --- ARM the driver (installs the NPT execute-trap; no bytes touched) ---
     {
@@ -1356,6 +1387,10 @@ int wmain(int argc, wchar_t** argv)
     }
 
 cleanup:
+    // The console control handler may be running on its own thread, on these
+    // same handles and this same stub. Hold its lock from here to the last
+    // close, so it never uses a handle about to close, or a stub being freed.
+    if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
     if (armed)
     {
         // DISARM before anything else happens to the target, and it must
@@ -1395,5 +1430,6 @@ cleanup:
     g_CtrlParkStub = 0;
     if (proc != nullptr) { CloseHandle(proc); }
     if (dev != INVALID_HANDLE_VALUE) { CloseHandle(dev); }
+    if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
     return rc;
 }
