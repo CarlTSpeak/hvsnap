@@ -167,8 +167,20 @@ finding, no regression).**
   polling was still on), and waits for the hit on "parked" as well as on
   "moved". A park landing after the final QUERY used to be reported as no
   hit, and cleanup then disarmed and freed the park stub under the parked
-  thread. If the target is parked and still no hit is read, cleanup now
-  leaves the trap armed and the stub in place, and says so.
+  thread. "Parked" and "hit" are two flags: the park claims `Hit`, writes
+  the register payload, publishes `HitTid`, and only then sets `HitReady`,
+  which is what QUERY reports; the gap is a few dozen instructions, so the
+  retry on "parked" is 5 s. If the record is still not read, the target is
+  released the way the hit path ends: disarm first (that releases the
+  driver's lock on the target's page), then any thread parked on the stub
+  is moved back to the target address and resumed, and cleanup proceeds.
+  A first version of this (e77c701) left the trap armed instead and could
+  then have terminated the target with the page lock held, which bugchecks
+  the host (PROCESS_HAS_LOCKED_PAGES); F rejected it, and it is gone.
+- hvctl: DISARM's result is checked, in cleanup and before the thaw. If it
+  fails, the target is not terminated and the park stub (target memory,
+  allocated by hvctl with VirtualAllocEx) is not freed, and the output says
+  the driver still holds its lock.
 - hvctl: one failure no longer prints both "polling goes on" and "Polling
   stopped" (`--recheck-failures 1`, or a multiple of 16). The timeout line
   says why polling stopped, and blames an old frame only after failed calls.
