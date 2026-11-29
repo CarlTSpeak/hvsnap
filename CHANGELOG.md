@@ -407,6 +407,12 @@ the mutex and every process exit waits behind it. `TargetCr3` is cleared only
 when the target exits while armed; after a DISARM the usual way, a later exit
 of the target does not match and the value stays (it wants a cloak PID that
 DISARM keeps).
+On the power callback's way out above APC_LEVEL, which F judges
+unreachable: it devirtualizes without disarming, and after the resume
+`g_SharedVpData` is not null again, so a later DISARM finds `tablesLive` true and
+writes `SavedPde` through `g_Target.Pde` into freed memory; the null check covers
+only the time while devirtualized. Open (F on 6cad164): an NPT generation counter
+built into ARM and RECHECK and compared at DISARM.
 **Conditions for the window (F, unchanged).** Sleep, hibernate AND fast-startup
 shutdown off for the whole window (a fast-startup shutdown is a hibernate);
 the first kill-while-armed run only where a bugcheck costs nothing.
