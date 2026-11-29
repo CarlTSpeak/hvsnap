@@ -376,3 +376,39 @@ three existing C4100s). Not signed, not loaded, not run. J's 221 checks were
 run on 2c876f2 with the one word changed locally, not on this commit: the
 critical section changes what the handler does around cleanup and wants that
 regression again on this head.
+
+**Round 5 (F on adce659): safe to load for a test, no blocking findings; J's T2
+on adce659: 40 scenarios, 246 checks, 0 failed.** One new race was in (A), and
+is closed here: the power-state callback released `g_TargetMutex` before
+devirtualizing, and `g_SharedVpData` goes null only after the last processor is
+devirtualized (and is published before the first is virtualized on resume), so
+an ARM or RECHECK in that gap armed against nested page tables that were being
+freed, or not live yet, and flushed on a devirtualized core. The callback now
+holds the mutex across the whole of both `SvDevirtualizeAllProcessors` and
+`SvVirtualizeAllProcessors`; ARM and RECHECK then wait, and find
+`g_SharedVpData` null and refuse, or the tables live. Also in this commit:
+- DISARM no longer writes through `g_Target.Pde` or flushes when
+  `g_SharedVpData` is null. That state is reachable only by the callback's way
+  out above APC_LEVEL, which F judges unreachable; before, a DISARM then would
+  have written into freed tables and flushed without a hypervisor. RECHECK
+  already refuses on a null `g_SharedVpData`.
+- On leaving S0 the TSC cloak is stopped, while its disable call can still run.
+  It was not carried into the VMCBs built on resume, so the intercept was gone
+  while QUERY still reported the cloak active.
+- Wording: what `g_Target.Pde` points into is the nested page tables, which
+  devirtualization frees; "a freed split table" was wrong.
+**Not fixed, said by F, target only, non-blocking.** A step-over interrupted by
+sleep can swallow one guest #DB. hvctl's console handler suspends and resumes
+each thread once, so it does not undo a freeze hvctl had in progress (the
+comment says it does), and the main thread's thaw and release loops do not take
+`g_CtrlLock`, so an interrupt during them resumes twice. The handler does not
+keep the park stub when moving a parked thread fails. A large TRACE_DRAIN holds
+the mutex and every process exit waits behind it. `TargetCr3` is cleared only
+when the target exits while armed; after a DISARM the usual way, a later exit
+of the target does not match and the value stays (it wants a cloak PID that
+DISARM keeps).
+**Conditions for the window (F, unchanged).** Sleep, hibernate AND fast-startup
+shutdown off for the whole window (a fast-startup shutdown is a hibernate);
+the first kill-while-armed run only where a bugcheck costs nothing.
+**Verification.** Built only (driver /W4 /WX, 0 warnings). Not signed, not
+loaded, not run; no machine has slept or resumed with this driver.

@@ -1957,6 +1957,8 @@ SvDisarmNptTrap (
     VOID
     )
 {
+    BOOLEAN tablesLive;
+
     InterlockedExchange(&g_Target.Active, 0);
 
     //
@@ -2002,14 +2004,24 @@ SvDisarmNptTrap (
     // touching the split table) before we free it. Only after that do we clear
     // NptArmed and release resources.
     //
-    if (g_Target.Pde != nullptr)
+    //
+    // The nested tables can be gone while the flag still says armed: the
+    // power-state callback's way out above APC_LEVEL leaves that state. Then
+    // there is nothing to restore and nothing to flush on: only release.
+    // (F's review of adce659, round 5.)
+    //
+    tablesLive = (g_SharedVpData != nullptr);
+    if (tablesLive && g_Target.Pde != nullptr)
     {
         // One 64-bit store, like the three other PDE publications (ARM and the
         // two in RECHECK): no concurrent walker can see a half-written entry.
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(g_Target.Pde),
                               static_cast<LONG64>(g_Target.SavedPde.AsUInt64));
     }
-    SvFlushNestedTlbAllProcessors();
+    if (tablesLive)
+    {
+        SvFlushNestedTlbAllProcessors();
+    }
 
     InterlockedExchange(&g_Target.NptArmed, 0);
 
@@ -2020,7 +2032,10 @@ SvDisarmNptTrap (
     // the free, as RECHECK does, so that handler is through before the table
     // goes away.
     //
-    SvFlushNestedTlbAllProcessors();
+    if (tablesLive)
+    {
+        SvFlushNestedTlbAllProcessors();
+    }
 
     if (g_Target.SplitTable != nullptr)
     {
@@ -4622,12 +4637,36 @@ SvPowerCallbackRoutine (
         goto Exit;
     }
 
+    //
+    // Both branches hold g_TargetMutex across the whole change of the nested
+    // page tables (F's review of adce659, round 5). g_SharedVpData goes null
+    // only after the last processor is devirtualized, and is published before
+    // the first is virtualized: in between, an ARM or RECHECK that got the
+    // mutex would arm against tables that are being freed or are not live yet,
+    // and its flush would run on a devirtualized core. With the mutex held,
+    // ARM and RECHECK wait, and then find g_SharedVpData null (ARM and RECHECK
+    // refuse) or the tables live. Both routines are legal at APC_LEVEL.
+    //
+    // The mutex is legal here only if this callback runs at PASSIVE_LEVEL or
+    // APC_LEVEL. The resume branch already relies on that (SvVirtualizeAllProcessors
+    // is for APC_LEVEL at most); nothing in this driver shows the IRQL, so the
+    // guard leaves the old behaviour rather than corrupt an IRQL above it.
+    //
     if (Argument2 != FALSE)
     {
         //
         // The system has just reentered S0. Re-virtualize all processors.
         //
-        NT_VERIFY(NT_SUCCESS(SvVirtualizeAllProcessors()));
+        if (KeGetCurrentIrql() <= APC_LEVEL)
+        {
+            ExAcquireFastMutex(&g_TargetMutex);
+            NT_VERIFY(NT_SUCCESS(SvVirtualizeAllProcessors()));
+            ExReleaseFastMutex(&g_TargetMutex);
+        }
+        else
+        {
+            NT_VERIFY(NT_SUCCESS(SvVirtualizeAllProcessors()));
+        }
     }
     else
     {
@@ -4635,26 +4674,29 @@ SvPowerCallbackRoutine (
         // The system is about to exit system power state S0. De-virtualize all
         // processors.
         //
-        // The NPT goes with virtualization, so an armed trap is disarmed
-        // first: restored PDE, flush, unlocked, dereferenced while the
-        // flush still has a hypervisor to call. Left armed, a later exit,
-        // close or unload would disarm against a freed split table, and its
-        // flush would fault with virtualization off (F's review, round 4).
-        // The trace ring is stopped for the same reason. The mutex is legal
-        // here only if this callback runs at PASSIVE_LEVEL or APC_LEVEL. The
-        // resume branch already relies on that (SvVirtualizeAllProcessors is
-        // for APC_LEVEL at most); nothing in this driver shows the IRQL, so
-        // the guard leaves the old behaviour rather than corrupt an IRQL
-        // above it.
+        // The nested page tables go with virtualization, so an armed trap is
+        // disarmed first: PDE restored, flushed, unlocked, dereferenced while
+        // the flush still has a hypervisor to call. Left armed, a later exit,
+        // close or unload would write through g_Target.Pde into freed tables,
+        // and its flush would fault with virtualization off. The trace ring is
+        // stopped for the same reason. The TSC cloak's intercept is not carried
+        // into the new VMCBs of the resume, so it is stopped here, while its
+        // disable call can still run; left alone, QUERY would report a cloak
+        // that no longer exists.
         //
         if (KeGetCurrentIrql() <= APC_LEVEL)
         {
             ExAcquireFastMutex(&g_TargetMutex);
             SvDisarmNptTrap();
             SvTraceStop();
+            SvStopTscCloak();
+            SvDevirtualizeAllProcessors();
             ExReleaseFastMutex(&g_TargetMutex);
         }
-        SvDevirtualizeAllProcessors();
+        else
+        {
+            SvDevirtualizeAllProcessors();
+        }
     }
 
 Exit:
