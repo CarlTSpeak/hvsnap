@@ -528,6 +528,96 @@ static HVSNAP_TARGET g_Target;
 static volatile LONG g_RecheckBusy = 0;
 
 //
+// ARM, DISARM and RECHECK against each other, and against the target's exit
+// (F's review of PR 7, round 3). The trap's page lock (MmProbeAndLockPages in
+// ARM and RECHECK) is taken in the target's context: a target that exits with
+// it held bugchecks the host (PROCESS_HAS_LOCKED_PAGES). Only DISARM releases
+// it, so DISARM must also run from a process-exit callback for the target,
+// which makes it concurrent with ARM and RECHECK: hence this mutex.
+//
+// A fast mutex: it raises IRQL to APC_LEVEL and disables normal kernel APCs,
+// which is also the state the process-exit callback runs in (PASSIVE_LEVEL,
+// normal kernel APCs disabled). Everything ARM, DISARM and RECHECK do is legal
+// at APC_LEVEL: non-paged pool, the MDL routines, the inter-processor flush,
+// object dereference.
+//
+FAST_MUTEX g_TargetMutex;
+
+//
+// Non-zero while the process-exit callback is registered. Cleared before it is
+// unregistered, so a late invocation touches nothing.
+//
+static volatile LONG g_ProcessNotifyRegistered = 0;
+
+//
+// Process-exit callbacks of this driver currently running. DriverUnload
+// waits for this to reach zero after unregistering the callback.
+//
+static volatile LONG g_ProcessNotifyActive = 0;
+
+//
+// Open file objects on the control device. IRP_MJ_CLEANUP of the last one
+// disarms: that covers the controller being killed while the target lives.
+//
+static volatile LONG g_OpenFileObjects = 0;
+
+//
+// Process exits seen by the callback: PID and system time, newest last.
+// PsIsProcessTerminating is not an exported routine (checked against this
+// kernel's export table), so ARM recognises a target that is already past its
+// exit callback this way: an exit record for the target's PID dated at or
+// after the target's creation time belongs to this instance, because a PID is
+// reused only after the earlier process is gone, so an earlier instance's
+// exit time is before this one's creation time. Both are system time.
+// Guarded by g_TargetMutex: the callback writes, ARM reads.
+//
+#define HVSNAP_EXIT_RECORDS 32
+
+typedef struct _HVSNAP_EXIT_RECORD
+{
+    UINT64         Pid;
+    LARGE_INTEGER  Time;
+} HVSNAP_EXIT_RECORD;
+
+static HVSNAP_EXIT_RECORD g_ExitRecords[HVSNAP_EXIT_RECORDS];
+static LONG g_ExitRecordCount = 0;
+
+//
+// ARM calls this with g_TargetMutex held, before anything is locked.
+//
+static
+BOOLEAN
+SvProcessExitSeenAfter (
+    _In_ UINT64 Pid,
+    _In_ LARGE_INTEGER CreationTime
+    )
+{
+    LONG index;
+    LONG oldest;
+
+    oldest = g_ExitRecordCount - HVSNAP_EXIT_RECORDS;
+    if (oldest < 0)
+    {
+        oldest = 0;
+    }
+    //
+    // Newest first. The newest record for this PID decides: at or after the
+    // target's creation, this instance has exited; before it, the record is
+    // an earlier instance's and so is every older one.
+    //
+    for (index = g_ExitRecordCount - 1; index >= oldest; --index)
+    {
+        const HVSNAP_EXIT_RECORD* record = &g_ExitRecords[index % HVSNAP_EXIT_RECORDS];
+        if (record->Pid != Pid)
+        {
+            continue;
+        }
+        return (record->Time.QuadPart >= CreationTime.QuadPart) ? TRUE : FALSE;
+    }
+    return FALSE;
+}
+
+//
 // Register-trace ring (feature: register trace). When Enabled, the #NPF handler
 // captures a record per matching hit into Ring[WriteIndex % Capacity] and keeps
 // running (no freeze). WriteIndex is a lock-free multi-producer reservation
@@ -1544,7 +1634,8 @@ SvFillSplitTableFromPde (
 
     @result         STATUS_SUCCESS or an error code.
  */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+// ARM runs with g_TargetMutex held, so at APC_LEVEL (F's review of PR 7, round 3).
+_IRQL_requires_max_(APC_LEVEL)
 static
 NTSTATUS
 SvArmNptTrap (
@@ -1572,6 +1663,7 @@ SvArmNptTrap (
     PPML4E_TREE tree;
     PPD_ENTRY_2MB pde;
     PPML4_ENTRY_2MB pdeAsTablePointer;
+    LARGE_INTEGER creationTime;
 
     process = nullptr;
     attached = FALSE;
@@ -1580,6 +1672,7 @@ SvArmNptTrap (
     splitTable = nullptr;
     cr3 = 0;
     pa.QuadPart = 0;
+    creationTime.QuadPart = 0;
 
     if (g_SharedVpData == nullptr)
     {
@@ -1594,6 +1687,24 @@ SvArmNptTrap (
     if (!NT_SUCCESS(status))
     {
         return status;
+    }
+
+    //
+    // A target whose exit is on record has already been through the exit
+    // callback, which found no target and did nothing; pages locked now would
+    // still be locked when the address space is cleaned, and that is the
+    // bugcheck this callback exists to prevent. Checked BEFORE anything is
+    // locked, with the mutex held: either the callback is done (on record:
+    // refuse here, nothing locked), or it has not run, and then it waits for
+    // this mutex and disarms whatever ARM arms.
+    //
+    creationTime.QuadPart = PsGetProcessCreateTimeQuadPart(process);
+    if (SvProcessExitSeenAfter(Pid, creationTime) != FALSE)
+    {
+        SvDebugPrint("ARM NPT: target 0x%p already exiting; not armed\n",
+                     reinterpret_cast<PVOID>(Pid));
+        ObDereferenceObject(process);
+        return STATUS_PROCESS_IS_TERMINATING;
     }
 
     pageVa = reinterpret_cast<PVOID>(TargetRip & ~(static_cast<UINT64>(PAGE_SIZE) - 1));
@@ -1819,9 +1930,13 @@ Failure:
 
     @details        Restores the original 2MB large-page PDE, flushes the nested
                     TLB on all cores, frees the split table, unlocks/pins, and
-                    dereferences the target process. Runs at PASSIVE_LEVEL.
+                    dereferences the target process. Called with g_TargetMutex
+                    held (APC_LEVEL): from the DISARM IOCTL, from the target's
+                    process-exit callback, from IRP_MJ_CLEANUP of the last
+                    handle, and from DriverUnload. Idempotent: nothing armed,
+                    nothing done.
  */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+_IRQL_requires_max_(APC_LEVEL)
 static
 VOID
 SvDisarmNptTrap (
@@ -1947,13 +2062,17 @@ SvDisarmNptTrap (
                     (Changed=0) when the frame is unchanged, the trap is not
                     armed, or the target already parked; Reply->State says
                     which of the three it was. Errors propagate (hvctl
-                    surfaces them). Serialized by a busy flag.
+                    surfaces them). Serialized by g_TargetMutex (the busy
+                    flag is kept and is redundant).
 
     @param[out]     Reply - old/new GPAs and Changed (always filled).
 
     @result         STATUS_SUCCESS (see Changed), or an error.
 */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+// RECHECK runs with g_TargetMutex held, so at APC_LEVEL. It never waits on
+// anything the target's threads hold: its attach and probe on a terminating
+// target either succeed (the exit callback has not run yet) or fail cleanly.
+_IRQL_requires_max_(APC_LEVEL)
 static
 NTSTATUS
 SvRecheckNptTrap (
@@ -2232,7 +2351,8 @@ Abort:
 
     @result         STATUS_SUCCESS, or an error if already tracing / OOM.
  */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+// Called with g_TargetMutex held (APC_LEVEL) from the ARM IOCTL.
+_IRQL_requires_max_(APC_LEVEL)
 static
 NTSTATUS
 SvTraceStart (
@@ -2276,7 +2396,8 @@ SvTraceStart (
                     SvTraceCapture). A best-effort cross-core sync is issued here
                     too. Idempotent.
  */
-_IRQL_requires_max_(PASSIVE_LEVEL)
+// Called with g_TargetMutex held (APC_LEVEL) from IRP_MJ_CLEANUP.
+_IRQL_requires_max_(APC_LEVEL)
 static
 VOID
 SvTraceStop (
@@ -3776,20 +3897,155 @@ Exit:
 }
 
 /*!
-    @brief      IRP_MJ_CREATE / IRP_MJ_CLOSE handler for the control device.
+    @brief          Process-notify callback: disarms when the armed target exits.
 
-    @details    The controller opens \\.\hvsnap to send IOCTLs; nothing to do
-                but succeed the open/close.
+    @details        The trap's page lock is charged to the target process; a
+                    process that exits with it held bugchecks the host
+                    (PROCESS_HAS_LOCKED_PAGES). This runs in the exiting
+                    thread, at PASSIVE_LEVEL with normal kernel APCs disabled,
+                    before the address space is cleaned, so unlocking here is
+                    in time. The WHOLE disarm runs here, synchronously: a
+                    queued worker could run after the address space is gone.
+                    It runs under g_TargetMutex, so it is serialized with
+                    ARM, DISARM and RECHECK. Only the armed target's exit does
+                    anything (F's review of PR 7, round 3).
+
+    @param[in]      ParentId - Unused.
+    @param[in]      ProcessId - The exiting process.
+    @param[in]      Create - FALSE for an exit.
+ */
+_Use_decl_annotations_
+static
+VOID
+SvProcessNotifyCallback (
+    HANDLE ParentId,
+    HANDLE ProcessId,
+    BOOLEAN Create
+    )
+{
+    UNREFERENCED_PARAMETER(ParentId);
+
+    if (Create != FALSE)
+    {
+        return;
+    }
+
+    //
+    // Counted first, tested second: DriverUnload clears the flag, unregisters,
+    // then waits for the count, so a callback that got in before the flag
+    // cleared is waited for, and one that got in after touches nothing.
+    //
+    InterlockedIncrement(&g_ProcessNotifyActive);
+    KeMemoryBarrier();
+    if (InterlockedCompareExchange(&g_ProcessNotifyRegistered, 1, 1) == 0)
+    {
+        InterlockedDecrement(&g_ProcessNotifyActive);
+        return;
+    }
+
+    ExAcquireFastMutex(&g_TargetMutex);
+
+    //
+    // Every exit goes on record (PID and time), armed or not: ARM reads the
+    // records to recognise a target whose exit came before the session.
+    //
+    {
+        HVSNAP_EXIT_RECORD* record = &g_ExitRecords[g_ExitRecordCount % HVSNAP_EXIT_RECORDS];
+        KeQuerySystemTime(&record->Time);
+        record->Pid = reinterpret_cast<UINT64>(ProcessId);
+        g_ExitRecordCount += 1;
+    }
+
+    if (g_Target.TargetProcess != nullptr &&
+        PsGetProcessId(g_Target.TargetProcess) == ProcessId)
+    {
+        SvDisarmNptTrap();
+        SvDebugPrint("target pid 0x%p exited: trap disarmed from the exit callback\n",
+                     reinterpret_cast<PVOID>(ProcessId));
+    }
+    ExReleaseFastMutex(&g_TargetMutex);
+
+    InterlockedDecrement(&g_ProcessNotifyActive);
+}
+
+/*!
+    @brief          IRP_MJ_CREATE handler for the control device.
+
+    @details        The controller opens \\.\hvsnap to send IOCTLs. Counted:
+                    IRP_MJ_CLEANUP of the last open file object disarms.
+*/
+_Use_decl_annotations_
+static
+NTSTATUS
+SvDispatchCreate (
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp
+    )
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    ExAcquireFastMutex(&g_TargetMutex);
+    InterlockedIncrement(&g_OpenFileObjects);
+    ExReleaseFastMutex(&g_TargetMutex);
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+/*!
+    @brief          IRP_MJ_CLEANUP handler for the control device.
+
+    @details        Sent when the last handle to a file object closes, which
+                    is also what happens when the controller is killed. When
+                    the last file object goes, the trap is disarmed: the
+                    controller will not. Also frees a trace ring a killed
+                    controller left behind. The TSC cloak is left alone on
+                    purpose: it is meant to outlive the controller.
+*/
+_Use_decl_annotations_
+static
+NTSTATUS
+SvDispatchCleanup (
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp
+    )
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    //
+    // Under the mutex with the count and the check, and with the count in
+    // SvDispatchCreate: a controller that opens again right after this
+    // cleanup, and arms, is not disarmed by it.
+    //
+    ExAcquireFastMutex(&g_TargetMutex);
+    if (InterlockedDecrement(&g_OpenFileObjects) == 0)
+    {
+        SvDisarmNptTrap();
+        SvTraceStop();
+        SvDebugPrint("last control handle closed: trap disarmed\n");
+    }
+    ExReleaseFastMutex(&g_TargetMutex);
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+/*!
+    @brief          IRP_MJ_CLOSE handler for the control device.
 
     @param[in]  DeviceObject - Unused.
-    @param[in]  Irp - The create/close IRP.
+    @param[in]  Irp - The close IRP.
 
     @result     STATUS_SUCCESS.
  */
 _Use_decl_annotations_
 static
 NTSTATUS
-SvDispatchCreateClose (
+SvDispatchClose (
     PDEVICE_OBJECT DeviceObject,
     PIRP Irp
     )
@@ -3856,6 +4112,10 @@ SvDispatchDeviceControl (
             // trap (so a #NPF never finds a half-initialized ring). If the ring
             // alloc fails, do not arm.
             //
+            // ARM, DISARM and RECHECK share g_TargetMutex with the target's
+            // exit callback (F's review of PR 7, round 3).
+            //
+            ExAcquireFastMutex(&g_TargetMutex);
             status = STATUS_SUCCESS;
             if (request->TraceEnabled != 0)
             {
@@ -3874,6 +4134,7 @@ SvDispatchDeviceControl (
                     SvTraceStop();      // arm failed - undo the ring
                 }
             }
+            ExReleaseFastMutex(&g_TargetMutex);
         }
         else
         {
@@ -3886,7 +4147,9 @@ SvDispatchDeviceControl (
         // driver: "not armed" is a success too. What hvctl's check of the
         // result catches is the request not arriving (the device gone), not a
         // disarm the driver declined to do.
+        ExAcquireFastMutex(&g_TargetMutex);
         SvDisarmNptTrap();
+        ExReleaseFastMutex(&g_TargetMutex);
         status = STATUS_SUCCESS;
         break;
 
@@ -3909,7 +4172,9 @@ SvDispatchDeviceControl (
         {
             PHVSNAP_RECHECK_REPLY reply =
                 static_cast<PHVSNAP_RECHECK_REPLY>(Irp->AssociatedIrp.SystemBuffer);
+            ExAcquireFastMutex(&g_TargetMutex);
             status = SvRecheckNptTrap(reply);
+            ExReleaseFastMutex(&g_TargetMutex);
             information = sizeof(HVSNAP_RECHECK_REPLY);
         }
         else
@@ -4033,6 +4298,7 @@ DriverEntry (
     UNICODE_STRING deviceName;
     UNICODE_STRING symbolicLinkName;
     BOOLEAN symbolicLinkCreated;
+    BOOLEAN processNotifyRegistered;
 
     UNREFERENCED_PARAMETER(RegistryPath);
 
@@ -4040,16 +4306,19 @@ DriverEntry (
 
     callbackRegistration = nullptr;
     symbolicLinkCreated = FALSE;
+    processNotifyRegistered = FALSE;
     DriverObject->DriverUnload = SvDriverUnload;
 
     //
     // Create the control device (\Device\hvsnap) and its user-visible symbolic
     // link (\DosDevices\hvsnap -> \\.\hvsnap) so the privileged controller can
     // send ARM / DISARM / QUERY IOCTLs. FILE_DEVICE_SECURE_OPEN applies the
-    // device's ACL to name-based opens.
+    // device's ACL to name-based opens. IRP_MJ_CLEANUP of the last file object
+    // disarms (a controller that was killed).
     //
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = SvDispatchCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = SvDispatchCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = SvDispatchCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP] = SvDispatchCleanup;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = SvDispatchClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SvDispatchDeviceControl;
 
     deviceName = RTL_CONSTANT_STRING(HVSNAP_DEVICE_NAME);
@@ -4075,6 +4344,22 @@ DriverEntry (
         goto Exit;
     }
     symbolicLinkCreated = TRUE;
+
+    //
+    // The process-exit callback, and the mutex it shares with ARM, DISARM and
+    // RECHECK (F's review of PR 7, round 3). Registered before anything can
+    // arm, so no session can exist without it; a driver that cannot register
+    // it does not load. The flag that lets the callback act is set only at
+    // the very end, when the driver is staying.
+    //
+    ExInitializeFastMutex(&g_TargetMutex);
+    status = PsSetCreateProcessNotifyRoutine(SvProcessNotifyCallback, FALSE);
+    if (!NT_SUCCESS(status))
+    {
+        SvDebugPrint("Failed to register the process-exit callback (0x%08x).\n", status);
+        goto Exit;
+    }
+    processNotifyRegistered = TRUE;
 
     //
     // Opts-in no-execute (NX) nonpaged pool when available for security. By
@@ -4135,12 +4420,24 @@ Exit:
         //
         NT_ASSERT(callbackRegistration);
         g_PowerCallbackRegistration = callbackRegistration;
+        InterlockedExchange(&g_ProcessNotifyRegistered, 1);
     }
     else
     {
         //
         // On any failure, clean up stuff as needed.
         //
+        if (processNotifyRegistered != FALSE)
+        {
+            //
+            // Nothing can have armed: no controller has had the device. Take
+            // the callback back out; nothing can be in it.
+            //
+            if (PsSetCreateProcessNotifyRoutine(SvProcessNotifyCallback, TRUE) != STATUS_SUCCESS)
+            {
+                SvDebugPrint("Failed to unregister the process-exit callback.\n");
+            }
+        }
         if (callbackRegistration != nullptr)
         {
             ExUnregisterCallback(callbackRegistration);
@@ -4173,17 +4470,49 @@ SvDriverUnload (
     )
 {
     UNICODE_STRING symbolicLinkName;
+    NTSTATUS notifyStatus;
+    ULONG waitIndex;
 
     UNREFERENCED_PARAMETER(DriverObject);
 
     SV_DEBUG_BREAK();
 
     //
+    // The process-exit callback comes out FIRST, before anything it could
+    // touch is torn down: a callback left registered after unload is a
+    // guaranteed bugcheck (F's review of PR 7, round 3). The flag drops
+    // first so a late invocation does nothing; then the callback is
+    // unregistered and the result checked; then a bounded wait for any
+    // invocation still inside the driver.
+    //
+    InterlockedExchange(&g_ProcessNotifyRegistered, 0);
+    notifyStatus = PsSetCreateProcessNotifyRoutine(SvProcessNotifyCallback, TRUE);
+    if (notifyStatus != STATUS_SUCCESS)
+    {
+        SvDebugPrint("Unregistering the process-exit callback failed (0x%08x).\n",
+                     notifyStatus);
+    }
+    for (waitIndex = 0; waitIndex < 2000; ++waitIndex)
+    {
+        if (InterlockedCompareExchange(&g_ProcessNotifyActive, 0, 0) == 0)
+        {
+            break;
+        }
+        KeStallExecutionProcessor(50);
+    }
+    if (waitIndex >= 2000)
+    {
+        SvDebugPrint("A process-exit callback is still running after 100 ms.\n");
+    }
+
+    //
     // If a trap is still armed, remove it first (restores the NPT and frees the
     // split table / MDL / process reference) while virtualization is still up so
     // the cross-core TLB flush can run.
     //
+    ExAcquireFastMutex(&g_TargetMutex);
     SvDisarmNptTrap();
+    ExReleaseFastMutex(&g_TargetMutex);
 
     //
     // Free the trace ring (disarm above already synchronized all cores, so no

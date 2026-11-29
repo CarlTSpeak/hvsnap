@@ -275,6 +275,81 @@ std::vector<DWORD> EnumThreadIds(DWORD pid)
     return ids;
 }
 
+//
+// For the console control handler. hvctl's cleanup does not run when hvctl is
+// interrupted (Ctrl+C, a closing console, logoff, shutdown), and the trap's
+// page lock is charged to the target: left armed, it is the one thing in this
+// tool that can bugcheck the host (F's review of PR 7, round 3). The handler
+// disarms first, by IOCTL, then releases the target as the release path does.
+// The driver disarms again when this process's last handle closes (its
+// IRP_MJ_CLEANUP): two covers, either one sufficient.
+//
+static HANDLE g_CtrlDevice = INVALID_HANDLE_VALUE;
+static HANDLE g_CtrlProcess = nullptr;
+static DWORD g_CtrlPid = 0;
+static unsigned long long g_CtrlRip = 0;
+static unsigned long long g_CtrlParkStub = 0;
+static bool g_CtrlLaunched = false;
+
+static void ReleaseTargetForInterrupt()
+{
+    DWORD r = 0;
+    wprintf(L"\n[!] Interrupted: disarming.\n");
+    if (g_CtrlDevice != INVALID_HANDLE_VALUE &&
+        !DeviceIoControl(g_CtrlDevice, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &r, nullptr))
+    {
+        wprintf(L"[!] DISARM failed (err %lu): the driver may still hold its lock on the target's page. "
+                L"The target is left alone; unload the driver while the target is still alive.\n", GetLastError());
+        return;
+    }
+    if (g_CtrlProcess != nullptr)
+    {
+        unsigned long long expected = 0;
+        HVSNAP_STATE st{};
+        if (g_CtrlDevice != INVALID_HANDLE_VALUE &&
+            DeviceIoControl(g_CtrlDevice, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &r, nullptr))
+        {
+            expected = st.ParkedCount;
+        }
+        // Each thread in turn: suspend, move it if it sits on the park stub, resume.
+        // Resuming also undoes a freeze hvctl had in progress.
+        size_t moved = 0;
+        for (DWORD tid : EnumThreadIds(g_CtrlPid))
+        {
+            HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
+            if (th == nullptr) { continue; }
+            if (SuspendThread(th) != (DWORD)-1)
+            {
+                alignas(16) CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(th, &ctx) && g_CtrlParkStub != 0 && ctx.Rip == g_CtrlParkStub)
+                {
+                    ctx.Rip = g_CtrlRip;
+                    if (SetThreadContext(th, &ctx)) { ++moved; }
+                }
+            }
+            ResumeThread(th);
+            CloseHandle(th);
+        }
+        wprintf(L"[+] Released: moved %zu parked thread(s) off the park stub (the driver counted %llu); "
+                L"resumed the threads.\n", moved, expected);
+    }
+    if (g_CtrlLaunched && g_CtrlProcess != nullptr)
+    {
+        wprintf(L"[!] Terminating launched target (interrupted).\n");
+        TerminateProcess(g_CtrlProcess, 1);
+    }
+}
+
+static BOOL WINAPI ConsoleControlHandler(DWORD type)
+{
+    UNREFERENCED_PARAMETER(type);
+    ReleaseTargetForInterrupt();
+    // FALSE: hvctl ends here. Its handles then close, and the driver's
+    // IRP_MJ_CLEANUP disarms again.
+    return FALSE;
+}
+
 // Trace .bin file header (written by `trace`, consumed by `trace-tocsv`).
 static const char kTraceMagic[8] = { 'H','V','T','R','R','E','C','1' };
 
@@ -574,6 +649,16 @@ int wmain(int argc, wchar_t** argv)
         wprintf(L"[*] Park stub at 0x%llx (jmp $)\n",
                 reinterpret_cast<unsigned long long>(parkStub));
     }
+
+    // From here on an interrupt has a target to release: the console control
+    // handler is registered last so it never runs with these half set.
+    SetConsoleCtrlHandler(ConsoleControlHandler, FALSE);
+    g_CtrlDevice = dev;
+    g_CtrlProcess = proc;
+    g_CtrlPid = pid;
+    g_CtrlRip = rip;
+    g_CtrlParkStub = reinterpret_cast<unsigned long long>(parkStub);
+    g_CtrlLaunched = launched;
 
     // --- ARM the driver (installs the NPT execute-trap; no bytes touched) ---
     {
@@ -1304,6 +1389,10 @@ cleanup:
         TerminateProcess(proc, 1);
     }
     if (hLaunchThread != nullptr) { CloseHandle(hLaunchThread); }
+    // Cleanup has run: an interrupt from here on must not act on handles about to close.
+    g_CtrlDevice = INVALID_HANDLE_VALUE;
+    g_CtrlProcess = nullptr;
+    g_CtrlParkStub = 0;
     if (proc != nullptr) { CloseHandle(proc); }
     if (dev != INVALID_HANDLE_VALUE) { CloseHandle(dev); }
     return rc;

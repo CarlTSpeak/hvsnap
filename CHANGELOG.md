@@ -237,6 +237,75 @@ follows frame changes.
   path once the request has reached it, so hvctl's check of its result
   catches the request not arriving, not a disarm the driver declined.
 
+**Round 3, the blocking item: the target's exit now disarms (F's brief).**
+The trap's page lock is charged to the target process, and only DISARM
+released it, so a target that exited while armed, or a controller that
+died before its cleanup, could leave it held (PROCESS_HAS_LOCKED_PAGES).
+Four covers, any one of them sufficient:
+
+1. **Driver: process-exit callback.** `PsSetCreateProcessNotifyRoutine`
+   (the plain routine: the Ex variant needs an integrity-checked image).
+   On the exit of the armed target, by PID, the WHOLE disarm runs there
+   and then, synchronously: it runs before the address space is cleaned,
+   so the unlock is in time; a queued worker could be after. The callback
+   runs at PASSIVE_LEVEL with normal kernel APCs disabled.
+2. **Driver: a fast mutex around ARM, DISARM and RECHECK**, which the exit
+   callback makes concurrent. It raises IRQL to APC_LEVEL and disables
+   normal kernel APCs, the callback's own state. Everything under it is
+   legal there: non-paged pool, the MDL routines, `KeStackAttachProcess`,
+   the inter-processor flush, object dereference. RECHECK waits on nothing
+   the target's threads hold: its attach and probe on a target that is
+   exiting either succeed before the exit callback or wait for the mutex
+   until it has run.
+3. **Driver: IRP_MJ_CLEANUP of the last open file object disarms**, which
+   is what happens when the controller is killed. It also frees a trace
+   ring a killed controller left behind. The TSC cloak is left alone on
+   purpose: it is meant to outlive the controller.
+4. **hvctl: a console control handler** (Ctrl+C, close, logoff, shutdown):
+   disarms by IOCTL, moves threads off the park stub, resumes the threads,
+   ends a launched target, then lets hvctl terminate.
+
+Two details F's brief asked for and how they were met:
+
+- **Unload unregisters the callback first**, before anything it could
+  touch is torn down, and checks the result. The callback is counted on
+  entry, so unload then waits (bounded, 100 ms) for any invocation still
+  inside the driver. A flag is cleared before the unregister, so a late
+  invocation does nothing.
+- **ARM on a target already past its exit callback.** The callback found
+  no target then and did nothing, and pages locked afterwards would stay
+  locked. `PsIsProcessTerminating` is the obvious test and is not
+  exported (checked against this kernel's export table, as was every
+  routine the driver now imports). Instead every process exit the callback
+  sees goes on record, PID and system time, under the mutex; ARM, before
+  it locks anything and under the same mutex, refuses a target whose PID
+  has an exit record dated at or after the target's creation time
+  (`PsGetProcessCreateTimeQuadPart`): a PID is reused only after the
+  earlier process is gone, so an earlier instance's exit time is before
+  this one's creation. With both under the mutex, either the callback is
+  done (ARM refuses, nothing locked) or it has not run (it waits for the
+  mutex and disarms what ARM arms).
+
+**Not verified.** Built only (driver /W4 /WX, 0 warnings; hvctl with its
+three existing C4100s). Not signed, not loaded, not run. Points a reviewer
+should weigh:
+- `MmProbeAndLockPages` at APC_LEVEL, with a fast mutex held, in ARM and
+  RECHECK. Common practice, and the pages of a target may need paging in.
+- The exit records compare system times. A wall clock that jumps backwards
+  between an exit and a later process's creation with the same PID makes
+  ARM refuse a live target (STATUS_PROCESS_IS_TERMINATING): it fails
+  closed, and hvctl shows the error.
+- The plain `PsSetCreateProcessNotifyRoutine` unregister's own waiting is
+  not relied on; the count is.
+- IRP_MJ_CLEANUP counts file objects under the mutex, and CREATE counts
+  under it too, so a controller that opens again right after a cleanup and
+  arms is not disarmed by it. Two controllers open at once keep the count
+  above one, and the exit of either does not disarm: only the last close
+  does, and the target's exit callback remains.
+- hvctl's console handler resumes every thread of the target, including
+  threads the target itself had suspended. The ordinary thaw does the
+  same.
+
 **Also.** `--recheck-ms` was undocumented; it and `--recheck-failures`
 are in the usage text. The "Not yet done" list of 2026-11-25 is out of
 date: the on-machine regression passed that day (0x142b16d78 fired from
