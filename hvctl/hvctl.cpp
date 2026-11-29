@@ -816,29 +816,59 @@ int wmain(int argc, wchar_t** argv)
                 {
                     const DWORD err = GetLastError();
                     ++recheckFailures;
-                    if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)
+                    if (err == ERROR_INVALID_FUNCTION)
                     {
+                        // STATUS_INVALID_DEVICE_REQUEST, from a driver built before
+                        // RECHECK existed. Only this error means "no RECHECK" (review
+                        // answer 2): error 50 is THIS driver refusing one frame.
                         wprintf(L"[i] this driver has no RECHECK (err %lu): the trap will not follow a copy-on-write.\n",
                                 err);
                         recheckUsable = false;
                     }
-                    else if (opt.RecheckFailures != 0 && recheckFailures >= opt.RecheckFailures)
+                    else
                     {
-                        wprintf(L"[!] RECHECK failed %u times in a row (last err %lu); the VA trap may be stale or disarmed. Polling stopped.\n",
-                                recheckFailures, err);
-                        recheckUsable = false;
-                    }
-                    else if (recheckFailures == 1 || recheckFailures % 16 == 0)
-                    {
-                        // the first failure of a run, then every 16th: a run of failures stays visible without a line per poll
-                        wprintf(L"[!] RECHECK failed (err %lu): %u in a row so far; polling goes on.\n",
-                                err, recheckFailures);
+                        if (recheckFailures == 1 || recheckFailures % 16 == 0)
+                        {
+                            // the first failure of a run, then every 16th: a run of failures stays visible without a line per poll
+                            if (err == ERROR_NOT_SUPPORTED)
+                            {
+                                wprintf(L"[!] RECHECK refused (err %lu): the page's new frame is above the driver's 1 TB map. "
+                                        L"The trap stays armed on the old frame. %u in a row so far; polling goes on.\n",
+                                        err, recheckFailures);
+                            }
+                            else
+                            {
+                                wprintf(L"[!] RECHECK failed (err %lu): %u in a row so far; the trap stays armed on its old frame; polling goes on.\n",
+                                        err, recheckFailures);
+                            }
+                        }
+                        if (opt.RecheckFailures != 0 && recheckFailures >= opt.RecheckFailures)
+                        {
+                            wprintf(L"[!] RECHECK failed %u times in a row (last err %lu); the trap stays armed on its old frame, "
+                                    L"which may be a frame nobody executes. Polling stopped.\n",
+                                    recheckFailures, err);
+                            recheckUsable = false;
+                        }
                     }
                 }
                 else
                 {
+                    if (recheckFailures != 0)
+                    {
+                        wprintf(L"[i] RECHECK answered again after %u failed call(s); polling goes on.\n", recheckFailures);
+                    }
                     recheckFailures = 0;
-                    if (rcp.Changed != 0)
+                    if (rcp.State == HVSNAP_RECHECK_NOT_ARMED)
+                    {
+                        wprintf(L"[i] RECHECK: the trap is not armed, so there is nothing to follow. Polling stopped.\n");
+                        recheckUsable = false;
+                    }
+                    else if (rcp.State == HVSNAP_RECHECK_PARKED)
+                    {
+                        wprintf(L"[i] RECHECK: the target is already parked.\n");
+                        recheckUsable = false;
+                    }
+                    else if (rcp.Changed != 0)
                     {
                         wprintf(L"[*] RECHECK: moved the VA trap after a frame change (COW): old GPA 0x%llx -> new GPA 0x%llx\n",
                                 rcp.OldGpa, rcp.NewGpa);
@@ -895,11 +925,21 @@ int wmain(int argc, wchar_t** argv)
         {
             HVSNAP_STATE last{};
             DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &last, sizeof(last), &ret, nullptr);
-            wprintf(L"[!] Timed out with no hit.");
+            wprintf(L"[!] Timed out with no hit");
+            if (opt.RecheckMs != 0 && !recheckUsable)
+            {
+                // say so: a trap left behind by stopped polling is the one
+                // reason a reached RIP gives no hit
+                wprintf(L" (RECHECK polling had stopped, so the trap may have stayed on an old frame)");
+            }
+            else if (opt.RecheckMs == 0)
+            {
+                wprintf(L" (RECHECK polling was off, so the trap did not follow copy-on-write)");
+            }
             if (opt.HaveWhen)
             {
-                wprintf(L" (predicate matched %llu time(s); RIP may not have been reached, "
-                        L"or the condition never held.)", last.MatchCount);
+                wprintf(L". Predicate matched %llu time(s); RIP may not have been reached, "
+                        L"or the condition never held.", last.MatchCount);
             }
             wprintf(L" Cleaning up.\n");
             goto cleanup;

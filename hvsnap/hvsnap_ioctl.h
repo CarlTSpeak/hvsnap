@@ -53,12 +53,22 @@
 // frame, not armed, or the target already parked); OldGpa/NewGpa are
 // page-aligned guest-physical addresses for diagnostics.
 //
+// State tells the three Changed=0 outcomes apart, so hvctl need not print
+// "nothing changed" for a trap that is not armed or a target that is parked.
+// It occupies the former Reserved word (same size and offset): a driver built
+// before it zeroed that word, which reads as HVSNAP_RECHECK_UNCHANGED.
+//
+#define HVSNAP_RECHECK_UNCHANGED  0   // armed, and the frame is the same
+#define HVSNAP_RECHECK_MOVED      1   // the trap was moved (Changed is 1 too)
+#define HVSNAP_RECHECK_NOT_ARMED  2   // no trap installed: nothing to re-resolve
+#define HVSNAP_RECHECK_PARKED     3   // the target is already parked
+
 typedef struct _HVSNAP_RECHECK_REPLY
 {
     unsigned __int64 OldGpa;
     unsigned __int64 NewGpa;
     unsigned __int32 Changed;
-    unsigned __int32 Reserved;
+    unsigned __int32 State;
 } HVSNAP_RECHECK_REPLY, *PHVSNAP_RECHECK_REPLY;
 
 //

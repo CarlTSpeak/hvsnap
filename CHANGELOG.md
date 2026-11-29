@@ -84,8 +84,8 @@ RECHECK call failed with error 998 while the game unpacked, polling
 stopped, and the trap was lost; a retry hit. `--recheck-failures=N`
 (default 5, 0 = never) stops polling only after N failed calls in a row,
 and a success restarts the count. The first failure of a run and then
-every 16th are printed. A driver with no RECHECK (error 1 or 50) is
-recognised at the first poll and reported once.
+every 16th are printed. A driver with no RECHECK is recognised at the
+first poll and reported once (see the follow-ups below: error 1 only).
 
 **hvctl: the last QUERY always runs.** The final QUERY before "Timed
 out with no hit" ran only while RECHECK was on, so with `--recheck-ms 0`
@@ -104,14 +104,58 @@ three paths; not seen on the machine.
 (`InterlockedExchange64`), like ARM and the two publications in
 RECHECK. No behavioural change.
 
-**Not changed, and why.** The #DB step-over handler re-reads
-`g_Target.SplitTable` and `g_Target.PtIndex` instead of a pair recorded
-at #NPF time. The leaf index is fixed by the trapped address's page
-within its 2 MB region, so a RECHECK move (same address, new frame)
-leaves it unchanged; and a move or a disarm releases the old split table
-only after a nested-TLB flush that has retired every in-flight handler.
-The re-read is sound as it stands (F's review had accepted it as
-non-blocking).
+**Not changed, and why (corrected the same day, after F's review).** The
+#DB step-over handler re-reads the table and the index instead of a pair
+recorded at #NPF time. The commit text of e039a64 and the first version of
+this paragraph said the index survives a move because it is fixed by the
+trapped page. That was wrong: `PtIndex` is `(GPA >> 12) & 0x1FF` of the
+frame, and RECHECK publishes a new one on every move (it matches the old
+one by 1 in 512). The re-read is still right, for another reason: a
+stepped instruction that faults into Windows leaves the core stepping, so
+the #DB can arrive after a whole move. Re-reading then acts on the live
+table and its current leaf, which is harmless; a pair saved at #NPF time
+would write into the freed old table.
+
+**Review follow-ups (F's kernel-safety review of e039a64: safe to load for
+a test, no blocking finding, no regression).**
+- Driver (a): the #NPF and #DB handlers read the split table once and
+  touch it only through an entry whose frame is the target page's;
+  RECHECK publishes the table last, in one locked store, after
+  `TargetGpa` and `PtIndex`. A mixed pair is then always an old table
+  under a new target, and it fails the frame test: the #NPF handler lets
+  the instruction fault again, the #DB handler leaves NX alone (the leaf
+  that replaced it was published with NX set). Before, a compiler reorder
+  could pair the new table with the old index and put NX on an unrelated
+  leaf, which the #NPF handler refuses, and bugchecks on.
+- Driver (b): DISARM keeps a second nested-TLB flush between clearing
+  `NptArmed` and freeing the table, as RECHECK does: a #DB that passed
+  the armed check just before the exchange is through before the table
+  goes away.
+- Driver (c), target only: a re-fault on a core that is already stepping
+  no longer overwrites `GuestTfWasSet` with our own TF (the #DB would then
+  have left TF set: EXCEPTION_SINGLE_STEP in the target). Not fixed: a
+  faulting step can migrate cores, and the #DB then lands where `Stepping`
+  is FALSE and is reflected to the guest.
+- Driver: `HVSNAP_RECHECK_REPLY.Reserved` is now `State` (0 unchanged,
+  1 moved, 2 not armed, 3 parked). Same size and offset; a driver built
+  before it zeroed the word, which reads as 0.
+- hvctl: only error 1 (STATUS_INVALID_DEVICE_REQUEST) means "this driver
+  has no RECHECK". Error 50 (STATUS_NOT_SUPPORTED) is this driver refusing
+  a frame above its 1 TB map and gets its own line, saying the trap stays
+  on the old frame; it counts toward `--recheck-failures` like the other
+  real failures (21, 87, 170, 998, 1450). A failed RECHECK no longer says
+  "stale or disarmed" (nothing is disarmed: the trap stays armed on the
+  old frame). A success after failures prints a line. "Not armed" and
+  "already parked" replies print a line and stop the polling. "Timed out
+  with no hit" says when polling had stopped, or was off.
+- Not changed, a question for F: the flush is `KeIpiGenericCall`, which
+  guarantees that every core runs the routine, not that no core is
+  mid-handler afterwards (a core inside a handler with interrupts enabled
+  takes the IPI inside it). So "the flush retires every in-flight handler"
+  holds only if no handler is stalled between its read of the table and
+  its write for the length of a flush and a free. Seen as remote, not as
+  zero. The fix, if F wants one, is to defer the free of an old table
+  until no core is inside a handler that began before the publication.
 
 **Also.** `--recheck-ms` was undocumented; it and `--recheck-failures`
 are in the usage text. The "Not yet done" list of 2026-11-25 is out of
@@ -124,3 +168,10 @@ not started.
 C4100s in snapshot.cpp) and the driver (/W4 /WX, 0 warnings). Not yet
 run on the machine: the driver change is one store; the hvctl changes
 want one regression run in an announced load window.
+
+**Verification of the follow-ups.** Both rebuilt from the branch head
+(driver /W4 /WX, 0 warnings; hvctl with its three existing C4100s).
+Not signed, not loaded, not run. The driver that was in x64/Release at
+16:04 predates e039a64 and pin-current is from 25 Nov: whatever is loaded
+must be rebuilt and signed from the branch head after F re-reviews these
+changes.

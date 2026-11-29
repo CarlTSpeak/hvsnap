@@ -1150,9 +1150,36 @@ SvHandleNestedPageFault (
     //
     if (processorIndex < HVSNAP_MAX_PROCESSORS)
     {
-        g_Target.SplitTable->Entries[g_Target.PtIndex].Fields.NoExecute = 0;
-        g_StepState[processorIndex].GuestTfWasSet =
-            ((VpData->GuestVmcb.StateSaveArea.Rflags & RFLAGS_TF) != 0);
+        //
+        // Review follow-up (a), 2026-11-29: the table is read once, and it is
+        // touched only through an entry that really maps the target page.
+        // RECHECK publishes TargetGpa and PtIndex before the table, so a pair
+        // that fails the frame test is an old table under a new target: its
+        // leaf is dead, and once it is freed the write would be worse than
+        // useless. The instruction then faults again on the live leaf.
+        //
+        PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
+        const UINT64 targetFrame = g_Target.TargetGpa >> PAGE_SHIFT;
+        const ULONG leaf = g_Target.PtIndex;
+
+        if ((table == nullptr) || (table->Entries[leaf].Fields.PageFrameNumber != targetFrame))
+        {
+            VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
+            return TRUE;
+        }
+        table->Entries[leaf].Fields.NoExecute = 0;
+        if (g_StepState[processorIndex].Stepping == FALSE)
+        {
+            //
+            // Review follow-up (c): only the fault that starts a step-over may
+            // record the guest's TF. A re-fault while this core is stepping
+            // would record our own TF and the #DB would then leave it set.
+            //
+            g_StepState[processorIndex].GuestTfWasSet =
+                ((VpData->GuestVmcb.StateSaveArea.Rflags & RFLAGS_TF) != 0);
+        }
         VpData->GuestVmcb.StateSaveArea.Rflags |= RFLAGS_TF;
         g_StepState[processorIndex].Stepping = TRUE;
 
@@ -1213,17 +1240,31 @@ SvHandleDebugException (
         {
             VpData->GuestVmcb.StateSaveArea.Rflags &= ~static_cast<UINT64>(RFLAGS_TF);
         }
-        if (InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0 ||
-            g_Target.SplitTable == nullptr)
+        if (InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0)
         {
             g_StepState[processorIndex].Stepping = FALSE;
             VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
             return;
         }
         {
-            PNESTED_PAGE_TABLE table = g_Target.SplitTable;
+            //
+            // Review follow-up (a), 2026-11-29: one read of the table, and NX
+            // goes back only on an entry that maps the target page. NX on a
+            // wrong leaf of the live table would fault an unrelated page,
+            // which the #NPF handler refuses and bugchecks on. A step-over
+            // whose leaf has moved in the meantime needs nothing: the leaf
+            // that replaced it was published with NX already set.
+            //
+            PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
+            const UINT64 targetFrame = g_Target.TargetGpa >> PAGE_SHIFT;
             const ULONG leaf = g_Target.PtIndex;
-            table->Entries[leaf].Fields.NoExecute = 1;
+
+            if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
+            {
+                table->Entries[leaf].Fields.NoExecute = 1;
+            }
         }
         g_StepState[processorIndex].Stepping = FALSE;
         VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
@@ -1827,6 +1868,15 @@ SvDisarmNptTrap (
 
     InterlockedExchange(&g_Target.NptArmed, 0);
 
+    //
+    // Review follow-up (b), 2026-11-29: a #DB that passed the armed check
+    // just before the exchange can still be in flight, as RECHECK's own
+    // comment allows. Keep a second flush between the last state change and
+    // the free, as RECHECK does, so that handler is through before the table
+    // goes away.
+    //
+    SvFlushNestedTlbAllProcessors();
+
     if (g_Target.SplitTable != nullptr)
     {
         SvFreePageAlingedPhysicalMemory(g_Target.SplitTable);
@@ -1879,8 +1929,9 @@ SvDisarmNptTrap (
 
                     NptArmed stays 1 across the move. No-op success
                     (Changed=0) when the frame is unchanged, the trap is not
-                    armed, or the target already parked; errors propagate
-                    (hvctl surfaces them). Serialized by a busy flag.
+                    armed, or the target already parked; Reply->State says
+                    which of the three it was. Errors propagate (hvctl
+                    surfaces them). Serialized by a busy flag.
 
     @param[out]     Reply - old/new GPAs and Changed (always filled).
 
@@ -1923,10 +1974,12 @@ SvRecheckNptTrap (
     }
     if (InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0)
     {
+        Reply->State = HVSNAP_RECHECK_NOT_ARMED;
         return STATUS_SUCCESS;              // not armed: nothing to re-resolve
     }
     if (InterlockedCompareExchange(&g_Target.Hit, 1, 1) != 0)
     {
+        Reply->State = HVSNAP_RECHECK_PARKED;
         return STATUS_SUCCESS;              // already parked: leave it alone
     }
     if (InterlockedCompareExchange(&g_RecheckBusy, 1, 0) != 0)
@@ -2086,11 +2139,16 @@ SvRecheckNptTrap (
     //
     // Publish the new state (the ARM ordering rule: a #NPF on the new leaf
     // must find a consistent g_Target), then repoint with a single store.
+    // Review follow-up (a), 2026-11-29: the table is published LAST, in one
+    // locked store, after every field the handlers pair it with (TargetGpa,
+    // PtIndex). A handler that reads the table once therefore holds either
+    // the old table under the old pair or the new table under the new pair;
+    // anything mixed is old-table-under-new-target, which its frame test
+    // refuses.
     //
     g_Target.TargetGpa = newGpa;
     g_Target.PtIndex = ptIndex;
     g_Target.Pde = newPde;
-    g_Target.SplitTable = newSplit;
     g_Target.LockedMdl = newMdl;
     if (!sameRegion)
     {
@@ -2100,6 +2158,7 @@ SvRecheckNptTrap (
     g_Target.TargetCr3 = cr3;
     newMdl = nullptr;                          // ownership moved to g_Target
     KeMemoryBarrier();
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), newSplit);
 
     newPdeAsTablePointer = reinterpret_cast<PPML4_ENTRY_2MB>(newPde);
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&newPdeAsTablePointer->AsUInt64),
@@ -2121,6 +2180,7 @@ SvRecheckNptTrap (
 
     Reply->NewGpa = newGpa;
     Reply->Changed = 1;
+    Reply->State = HVSNAP_RECHECK_MOVED;
 
     SvDebugPrint("RECHECK NPT: MOVED rip=0x%llx oldGpa=0x%llx newGpa=0x%llx cr3=0x%llx\n",
                  g_Target.TargetRip, Reply->OldGpa, newGpa, cr3);
