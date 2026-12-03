@@ -366,7 +366,7 @@ to hvsnap, the *format* was not.
 
 ### 7.6 Extended-state sidecar v3 (`snapshot.ext3.json`)
 
-*(branch `z/ext3-v3-20261111`; build-validated, hardware validation pending —
+*(Hardware-validated on AMD Ryzen 9 5950X since 2026-11-13; see `V3.md` —
 the v2 sidecar above is frozen and byte-stable; everything below goes to a
 separate file with schema `slf.hvtrace.snapshot-ext.v3`. Skip with
 `--no-ext3`.)*
@@ -374,18 +374,19 @@ separate file with schema `slf.hvtrace.snapshot-ext.v3`. Skip with
 | Section | Fields | Provenance |
 |---|---|---|
 | `cpu_identity` | `vendor` (leaf-0 12-byte string) + `vendor_hex`, `max_leaf`, `max_extended_leaf`, `family`/`model`/`stepping` (SDM display-form decode of v2's `leaf1_eax`) | `host_cpu_enumeration` |
-| `tsc_calibration` | leaf `0x15` (core numerator, ref denominator, nominal TSC Hz) and `0x16` (base/max/bus MHz); zeros reported as not-enumerated, never guessed | `host_cpu_enumeration` |
-| `descriptor_tables` | `gdtr`/`idtr` {base, limit}, `ldtr`/`tr` {selector, base, limit, attrib} — the VMCB descriptor-cache view at the park event; base/limit are what SGDT/SIDT store, selectors what SLDT/STR store | `same_hit_guest` (needs the v3 driver tier; a pre-v3 driver ⇒ `absent`) |
-| `fp_state_upper` | `ymm0_upper..ymm15_upper` (AVX), `k0..k7`, `zmm*_upper`, `zmm16..31` (AVX-512, when XCR0 enables them) — the XSAVE features beyond v2's `fp_state`, read via `CONTEXT_XSTATE` + `LocateXStateFeature` | `parked_thread_context` |
-| `integrity` | `sha256` + size of every regular file in the snapshot directory except `snapshot.ext3.json` itself (written last) | computed |
+| `tsc_calibration` | leaf `0x15` (`leaf15_tsc_crystal_ratio_denominator` = `EAX`, `leaf15_tsc_crystal_ratio_numerator` = `EBX`, `leaf15_core_crystal_clock_hz` = `ECX`) and `0x16` (base/max/bus MHz, low 16 bits), each guarded by `max_leaf`; unenumerated leaves reported `absent`, never guessed | `host_cpu_enumeration` |
+| `descriptor_tables` | `gdtr`/`idtr` {base, limit}, `ldtr`/`tr` {selector, base, limit, attrib} — the VMCB descriptor-cache view at the park event; base/limit are what SGDT/SIDT store, selectors what SLDT/STR store, `attrib` is the AMD SVM VMCB 12-bit compacted attribute word (`type[3:0]`, `S[4]`, `DPL[6:5]`, `P[7]`, `AVL[8]`, `L[9]`, `D/B[10]`, `G[11]`) | `same_hit_guest` (needs the v3 driver tier; a pre-v3 driver ⇒ `absent`) |
+| `fp_state_upper` | `ymm0_upper..ymm15_upper` (AVX), `k0..k7`, `zmm*_upper`, `zmm16..31` (AVX-512, when XCR0 enables them) — the XSAVE features beyond v2's `fp_state`, read via `CONTEXT_XSTATE` + `GetXStateFeaturesMask` + `LocateXStateFeature` | `parked_thread_context` |
+| `integrity` | `sha256` + size of every file emitted by this snapshot capture except `snapshot.ext3.json` itself (written last; stale files in a reused directory are excluded) | computed |
 
 **Why leaf 0 matters:** the engine's vendor-law selection
 (`cpu_identity.vendor` for BSF/BSR retention, FCOMI, descriptor-table and
 other vendor-divergent fragments) was previously only a declared profile
 premise; this makes it a measured fact per capture.
 
-**Driver compatibility:** QUERY fills state progressively — the v2 tier
-(segment bases … CR8) is gated by `HVSNAP_STATE_V2_SIZE` (232), the
+**Driver compatibility:** QUERY fills state progressively — the v1 tier
+(through `StolenTsc`) is gated by `HVSNAP_STATE_V1_SIZE` (56), the v2 tier
+(segment bases … `HitCr8`) is gated by `HVSNAP_STATE_V2_SIZE` (240), and the
 descriptor-table tier by the full v3 struct, so every old-controller /
 new-driver and new-controller / old-driver pairing degrades gracefully and
 `descriptor_tables` reports `absent` rather than zeros against a pre-v3 driver.
@@ -407,9 +408,16 @@ new-driver and new-controller / old-driver pairing degrades gracefully and
   that physical page system-wide; other processes touching it get stepped over
   (CR3-gated, so only the target ever parks). Private/packed/self-modified code
   (the usual target) is unaffected.
-- **Minor timing leak:** during the one-instruction step-over the guest's
-  `RFLAGS.TF` is briefly set; a `PUSHF` executed in that single instruction could
-  observe it. Transient; accepted.
+- **TF-safe step-over (`PUSHF*`/`POPF*` & privilege transitions):** ordinary
+  instructions on the trapped page step via `RFLAGS.TF` + interrupt shadow.
+  `PUSHF*`/`POPF*` are decoded from the pinned page's kernel mapping and
+  stepped via a temporary `DR0..DR3` execute breakpoint at `RIP + instrLen`
+  (with `RFLAGS.TF` untouched and temporary `INTR`/`NMI`/fault intercepts),
+  eliminating the phantom `TF` leak that would otherwise crash targets that
+  save/restore `RFLAGS`. Privilege/exception `RFLAGS` transfers (`SYSCALL`,
+  `SYSRET`, `SYSENTER`, `SYSEXIT`, `IRET*`, `INT*`) and truncated cross-page
+  prefixes/escapes are refused cleanly (`HVSNAP_RECHECK_STEP_REFUSED`, clearing
+  NX and dropping `Active` without crashing the guest).
 - **Consistency:** `hvctl` suspends *all* target threads before dumping/handing
   off, so the snapshot is coherent and sibling threads can't race.
 - **Kernel debugger:** don't attach KD while loaded (see §5).
@@ -427,21 +435,23 @@ All exercised live with the driver signed + loaded, VBS off, test-signing on:
 - **Snapshot:** produced `regs.txt` (with e.g. `rcx` = the actual call argument
   at the RIP), `manifest.txt`, 53 region dumps + all OS-structure files; the
   region containing the target held the real, correct instruction bytes.
-- **Extended sidecar:** every `fp_state` field verified byte-identical to the
-  corresponding `regs.txt` rows (33/33 fields) on live captures; the CPUID
-  leaf-7 extension (`leaf7_ecx`/`leaf7_edx`) verified against a capture taken
-  with the rebuilt binary; v1 and v2 sidecar samples kept byte-stable across
-  loader tests.
+- **Extended sidecars (v2 + v3):** every v2 `fp_state` field verified
+  byte-identical to the corresponding `regs.txt` rows (33/33 fields) on live
+  captures; the v3 driver tier and `snapshot.ext3.json` (descriptor tables,
+  YMM upper halves, CPU identity, SHA-256 integrity) hardware-validated live
+  since 2026-11-13 (`V3.md`).
+- **Stage A COW `RECHECK`:** hardware-validated 2026-11-25 on live unpacking
+  targets (moved across COW frames and hit cleanly).
 - **Trace mode:** per-hit register records with every hit captured (ring
   overrun counted, never silently sampled); used for dispatcher/loop
   observation on protected targets.
 - **Debug hand-off:** hit thread left suspended exactly at the RIP with the NPT
   trap removed; frozen for the whole hold; resumes cleanly.
 
-> The hvsnap rename (from `hvtrace`) is build-verified (hvctl + probe + driver,
-> Release x64; hvctl has 3 known C4100 warnings, driver clean — see the Build
-> section in README.md) but has **not** been loaded or run on hardware; the
-> pre-rename build is the one the validation above was performed on.
+> The 2026-12-03 update (IOCTL ABI prefix-size fix, zero-TF-leak DRn step-over,
+> driver/controller hardening, and `snapshot.cpp` output-integrity fixes) is
+> build-verified (0 warnings across `hvsnap.sys`, `hvctl.exe`, `probe.exe`) and
+> unit-test-verified, ready for the next signed driver load window.
 
 ### Test fixture
 `hvtarget.c` (in the session scratchpad): prints its PID and the address of a

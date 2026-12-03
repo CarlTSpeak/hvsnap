@@ -23,7 +23,7 @@ read exactly those.)*
   per-region dumps, `manifest.txt` page walk), taken with **every thread
   suspended** — a coherent point-in-time image.
 - **Extended-state sidecar** (`snapshot.ext.json`, schema
-  `slf.hvsnap.snapshot-ext.v2`) — same-hit guest state (FS/GS bases, CR0/2/3/4,
+  `slf.hvtrace.snapshot-ext.v2`) — same-hit guest state (FS/GS bases, CR0/2/3/4,
   EFER, DR6/7, SYSCALL/SYSENTER MSRs, CPL, PAT, DBGCTL, guest-visible TSC,
   TSC_AUX, CR8), full parked x87/SSE state, and CPUID/xcr0 host facts — every
   field provenance-labeled; absent is reported, never zero-filled.
@@ -32,8 +32,8 @@ read exactly those.)*
   (leaf-0 vendor string), TSC calibration leaves, descriptor tables
   (GDTR/IDTR/LDTR/TR at the park event — SGDT/SIDT/SLDT/STR ground truth),
   XSAVE upper state (YMM halves, k-masks, ZMM), and a sha256 integrity list
-  of every emitted file. v2 emission is untouched; `--no-ext3` skips it.
-  Build-validated, hardware validation pending.
+  of every file emitted by this capture. v2 emission is untouched; `--no-ext3`
+  skips it. Hardware-validated on AMD Ryzen 9 5950X since 2026-11-13 (`V3.md`).
 - **Debugger hand-off** (`debug` / `--handoff`) — leaves the thread suspended
   exactly at the RIP with the trap removed, for x64dbg/WinDbg attach.
 - **Register trace** (`trace`) — per-hit GPR/RIP/RFLAGS/CR3/segment records on
@@ -51,47 +51,44 @@ read exactly those.)*
 ## Status
 
 Hardware-validated on AMD (Ryzen 9 5950X): load/unload cycles, freeze, full
-snapshot + sidecar (sidecar `fp_state` verified byte-identical to `regs.txt`),
-trace, debug hand-off, TSC cloak. See `DOCUMENTATION.md` §9.
-**The renamed tree builds clean** (hvctl, probe, driver — Release x64, see
-Build below); it has **not** been loaded or run on hardware — the §9
-validation was performed with the pre-rename `hvtrace` build. The v3 work
-(sidecar + descriptor-table driver tier, now on main) is likewise
-build-validated only (hvctl: same 3 known C4100s, driver: zero warnings;
-SHA-256 implementation validated 11/11 against hashlib vectors) — the
-descriptor-table/XSTATE paths need a quiet window with the v3 driver loaded,
-coordinated with the team. **`V3.md`** documents the new features and the
-executables.
+snapshot + v2/v3 sidecars (`fp_state` verified byte-identical to `regs.txt`,
+v3 descriptor tables / XSTATE / SHA-256 verified live since 2026-11-13 — see
+`V3.md` and `DOCUMENTATION.md` §9), Stage A COW `RECHECK` tracking (live
+2026-11-25), trace, debug hand-off, TSC cloak. The 2026-12-03 update (ABI
+prefix-size fix, zero-TF-leak `PUSHF*`/`POPF*` DRn step-over, driver/controller
+hardening, and `snapshot.cpp` output-integrity fixes) is build- and
+unit-test-verified (0 warnings across all targets; ready for the next signed
+driver load window).
 
 **Intel hosts:** not supported today — the driver is SVM/AMD-V only. An Intel
 VT-x + EPT variant is a recorded future item.
 
-## Build (verified on the renamed tree, 2026-11-11)
+## Build (verified 2026-12-03)
 
 Toolchain: VS2026 (18.10.3) + WDK `WindowsKernelModeDriver10.0`. From the repo
 root:
 
 ```
-hvctl\build-hvctl.cmd     # hvctl.exe  (cl /EHsc, x64)
-hvctl\build-probe.cmd     # probe.exe  (cl /EHsc, x64)
+hvctl\build-hvctl.cmd     # hvctl.exe  (cl /EHsc /W4, x64)
+hvctl\build-probe.cmd     # probe.exe  (cl /EHsc /W3, x64)
+hvctl\build-tests.cmd     # test_hvsnap.exe (C++ unit tests)
 "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" ^
   hvsnap.sln /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off
 ```
 
-- `hvctl.exe` — **3 warnings** `C4100` (parameters `hProc`, `pid`, `tag` of
-  `WriteExtendedSidecar`, `hvctl/snapshot.cpp:400-402`, are no longer used by
-  its body — vestigial; harmless).
-- `probe.exe` — clean, no warnings.
-- `hvsnap.sys` — clean, no warnings; output `x64\Release\hvsnap.sys`;
-  `Inf2Cat`/`DrvCat` skipped (no inf/catalog by design). Driver **not loaded**
-  (loading requires elevation + test-signing; see `tools/README.md`).
+- `hvctl.exe` — clean, 0 warnings (`/W4`).
+- `probe.exe` — clean, 0 warnings.
+- `hvsnap.sys` — clean, 0 warnings (`/W4 /WX`); output `x64\Release\hvsnap.sys`;
+  `Inf2Cat`/`DrvCat` skipped (no inf/catalog by design). Loading requires
+  elevation + test-signing; see `tools/README.md`.
 
-## Feeding the snapshots into Semantic Lifting Framwork
+## Feeding the snapshots into Semantic Lifting Framework
 
 Snapshots are consumed by the product as `--input-kind=hvtrace-snapshot` and
-read from `hvtrace.json` / `snapshot.ext.json` (`slf.hvtrace.snapshot-ext.*`).
-None of those format names changed with the tool rename — captures from
-hvsnap and from the pre-rename hvtrace builds are interchangeable.
+read from `hvtrace.json` / `snapshot.ext.json` (`slf.hvtrace.snapshot-ext.*`),
+with `snapshot.ext3.json` written alongside as a supplemental v3 sidecar. None
+of those format names changed with the tool rename — captures from hvsnap and
+from the pre-rename hvtrace builds are interchangeable.
 
 ## Building & running
 

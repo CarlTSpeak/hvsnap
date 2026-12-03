@@ -14,7 +14,7 @@ real capture (with illustrative values where a section postdates the sample).
   `0x` prefix unless noted (XMM/YMM rows are bare hex digits).
 - **Provenance is explicit.** Every measured fact names where it came from:
   `same_hit_guest` (captured in the hypervisor exit of the freeze itself —
-  the values the target instruction would have observed), 
+  the values the target instruction would have observed),
   `parked_thread_context` (suspended thread's Windows CONTEXT),
   `host_cpu_enumeration` (CPUID/xcr0 facts about the host CPU, not the
   frozen instruction), or `derived` (documented Win64 convention fallback).
@@ -225,14 +225,15 @@ other section is user-mode-only and always emitted. Values below are
   "schema": "slf.hvtrace.snapshot-ext.v3",
   "created_utc": "...", "freeze_rip": "0x...", "hit_tid": 1234,
   "cpu_identity": {
-    "vendor": "AuthenticAMD", "vendor_hex": "41757468656e746943414d4400",
+    "vendor": "AuthenticAMD", "vendor_hex": "41757468656e746963414d44",
     "max_leaf": 16, "max_extended_leaf": 2147483656,
     "family": 25, "model": 33, "stepping": 0,
     "leaf1_eax": "0xa20f10",
     "provenance": "host_cpu_enumeration"
   },
   "tsc_calibration": {
-    "leaf15_core_clock_numerator": 0, "leaf15_ref_clock_denominator": 0,
+    "leaf15_tsc_crystal_ratio_denominator": 2, "leaf15_tsc_crystal_ratio_numerator": 208,
+    "leaf15_core_crystal_clock_hz": 24000000,
     "leaf16_base_mhz": 3400,
     "provenance": "host_cpu_enumeration"
   },
@@ -252,29 +253,35 @@ other section is user-mode-only and always emitted. Values below are
     "algorithm": "sha256",
     "files": [ { "name": "manifest.txt", "bytes": 27440, "sha256": "..." }, ... ],
     "total_files": 480, "total_bytes": 609001472,
-    "note": "hashes every regular file in this snapshot directory except snapshot.ext3.json itself (this file is written last)"
+    "note": "hashes every file emitted by this snapshot capture except snapshot.ext3.json itself (this file is written last)"
   }
 }
 ```
 
-- `cpu_identity.vendor` is the exact 12-byte CPUID leaf-0 string (NUL-padded,
-  trimmed for the ASCII form; `vendor_hex` keeps the raw bytes) — the value
-  the engine's vendor-law selection keys on. `family`/`model` are shown in
-  SDM display form.
-- `tsc_calibration`: leaf 0x15 numerator/denominator (core:ref clock ratio;
-  `leaf15_nominal_tsc_hz` present only when the CPU enumerates it) and leaf
-  0x16 base/max/bus MHz. Zeros ⇒ not enumerated; a section where the CPU
-  enumerates neither leaf reads `status: "absent"`.
+- `cpu_identity.vendor` is the exact 12-byte CPUID leaf-0 string (`vendor_hex`
+  keeps the raw 12 bytes) — the value the engine's vendor-law selection keys
+  on. `family`/`model` are shown in SDM display form.
+- `tsc_calibration`: guarded by `max_leaf`. Leaf `0x15` (`max_leaf >= 0x15`):
+  `leaf15_tsc_crystal_ratio_denominator` (`EAX`),
+  `leaf15_tsc_crystal_ratio_numerator` (`EBX`), and
+  `leaf15_core_crystal_clock_hz` (`ECX`, or `null` when `0`). Leaf `0x16`
+  (`max_leaf >= 0x16`): `leaf16_base_mhz`, `leaf16_max_mhz`, `leaf16_bus_mhz`
+  (low 16 bits of `EAX`/`EBX`/`ECX`). A CPU that enumerates neither leaf
+  emits `"status": "absent"`.
 - `descriptor_tables` (needs the v3 driver tier): base/limit are what
-  SGDT/SIDT store, selectors what SLDT/STR store, `attrib` the hidden
-  descriptor-cache attribute word. Against a pre-v3 driver:
-  `{"status": "absent", "note": "driver without descriptor-table capture ..."}`.
-- `fp_state_upper` (user-mode, CONTEXT_XSTATE + `LocateXStateFeature`):
-  YMM upper halves, and on AVX-512 hosts k-masks/ZMM sections — the XSAVE
-  features beyond v2's `fp_state`. Absent (with reason) if AVX is not
-  enabled in XCR0 or the read fails.
-- `integrity`: sha256 + byte size of every file in the directory (sorted by
-  name), self-excluded.
+  SGDT/SIDT store, selectors what SLDT/STR store, `attrib` is the AMD SVM
+  VMCB 12-bit compacted descriptor-cache attribute word (`type[3:0]`, `S[4]`,
+  `DPL[6:5]`, `P[7]`, `AVL[8]`, `L[9]`, `D/B[10]`, `G[11]`). Against a pre-v3
+  driver: `{"status": "absent", "note": "driver without descriptor-table capture ..."}`.
+- `fp_state_upper` (user-mode, `CONTEXT_XSTATE` + `GetXStateFeaturesMask` +
+  `LocateXStateFeature`): YMM upper halves, and on AVX-512 hosts k-masks/ZMM
+  sections — the XSAVE features beyond v2's `fp_state`. Absent (with reason)
+  if `OSXSAVE` or AVX is not enabled in XCR0 or the thread context does not
+  return the feature.
+- `integrity`: sha256 + byte size of every file emitted by this snapshot
+  capture (sorted by name, self-excluded). Stale files left in a reused
+  directory are not swept into `integrity`, and any pre-existing
+  `snapshot.ext3.json` is removed at capture start (including under `--no-ext3`).
 
 ## 9. Consuming a capture — quick recipe
 

@@ -418,3 +418,79 @@ shutdown off for the whole window (a fast-startup shutdown is a hibernate);
 the first kill-while-armed run only where a bugcheck costs nothing.
 **Verification.** Built only (driver /W4 /WX, 0 warnings). Not signed, not
 loaded, not run; no machine has slept or resumed with this driver.
+
+## 2026-12-03 — Complete hardening, ABI fix, zero-TF-leak step-over, and output fixes
+
+**Driver & IOCTL ABI (`hvsnap_ioctl.h`, `hvsnap_step_decode.h`, `hvsnap.cpp`, `hvsnap.hpp`):**
+- **IOCTL ABI OOB-write fix (CRITICAL):** `HVSNAP_STATE_V1_SIZE` (was 48, now
+  `offsetof(HVSNAP_STATE, StolenTsc) + sizeof(UINT64)` = 56) and
+  `HVSNAP_STATE_V2_SIZE` (was 232, now `offsetof(HVSNAP_STATE, HitCr8) + sizeof(UINT64)`
+  = 240) are now derived via `offsetof` and compile-time `static_assert`ed in
+  both driver and `hvctl`, eliminating 8-byte kernel out-of-bounds writes on
+  exact-size v1/v2 caller buffers and short `Information` byte counts.
+  `HVSNAP_IOCTL_QUERY` also zeroes `state->Reserved1`.
+- **Zero-TF-leak `PUSHF*`/`POPF*` step-over + unsafe-transfer refusal:**
+  Added dependency-free `SvClassifyStepInstruction` (`hvsnap_step_decode.h`)
+  reading the pinned page via a non-executable system MDL mapping
+  (`MmGetSystemAddressForMdlSafe(..., MdlMappingNoExecute)` published before
+  `SplitTable`). On `#NPF` (`GIF == 0`):
+  - `PUSHF*`/`POPF*` step using a free `DR0..DR3` execute breakpoint at
+    `RIP + instrLen` with `RFLAGS.TF` completely untouched (zero guest memory
+    access, zero phantom `TF` leak), guarded by temporary `INTR`/`NMI` and
+    `#UD`/`#SS`/`#GP`/`#PF`/`#AC` intercepts so a pending interrupt or stack
+    guard fault cleanly restores `DRn`/`DR6`/`DR7`/intercepts and re-arms NX.
+  - Privilege/exception `RFLAGS` transfers (`SYSCALL`, `SYSRET`, `SYSENTER`,
+    `SYSEXIT`, `IRET*`, `INT*`), `LOCK PUSHF/POPF`, and cross-page truncated
+    prefixes/escapes are refused cleanly (`HVSNAP_RECHECK_STEP_REFUSED = 4`,
+    `NewGpa` = refused RIP), clearing NX and dropping `Active` without
+    crashing the guest.
+- **Closed PR #7 Round 5 residuals & lifecycle audit findings:**
+  - Monotonic `g_NptGeneration` counter incremented on virtualize/devirtualize,
+    recorded on `ARM`/`RECHECK`, and verified in `SvDisarmNptTrap`.
+  - `g_Target.CloakPid` preserved across normal `DISARM` so process-exit
+    clears `TargetCr3` on target exit even after disarm.
+  - Post-resolve `Hit`/`StepRefused` checks in `SvRecheckNptTrap` return
+    `HVSNAP_RECHECK_PARKED` / `HVSNAP_RECHECK_STEP_REFUSED`.
+  - `g_StepState` zeroed on S0 exit and driver unload.
+  - `DriverEntry` initializes `g_TargetMutex` before creating the device/symlink
+    and unwinds failures in reverse registration order; `SvDriverUnload`
+    unregisters the power callback and removes the symlink/device before
+    teardown under `g_TargetMutex`; `HVSNAP_IOCTL_CLOAK_OFF` holds
+    `g_TargetMutex` and gates `SvDisableTscCloakAllProcessors` on
+    `g_SharedVpData != nullptr`; `SvArmNptTrap` publishes `SplitTable` last via
+    `InterlockedExchangePointer`.
+  - Fixed LDTR/TR attribute bit-layout comment in `hvsnap_ioctl.h` to the
+    actual AMD SVM VMCB 12-bit compacted encoding (`AVL[8], L[9], D/B[10], G[11]`).
+
+**Controller & Snapshot Output (`hvctl.cpp`, `snapshot.cpp`):**
+- **Snapshot write & integrity hardening:** `WriteTextFile` and
+  `DumpMemoryToBinary` verify `fwrite` and `fclose` return values; `WriteSnapshot`
+  propagates failures to `hvctl`'s exit code (removing partial
+  `snapshot.ext3.json` on failure); pre-existing `snapshot.ext3.json` is deleted
+  at capture start so `--no-ext3` never leaves stale ext3 in a reused directory.
+  `WriteExt3Sidecar` `integrity` hashes **only** the sorted, deduplicated files
+  emitted by this capture (no directory-wide stale-file sweep), fails closed on
+  SHA-256 or `GetFileSizeEx` error, and constructs JSON arrays without risk of
+  trailing commas.
+- **CPUID & XSTATE correctness:** `WriteExt3Sidecar` guards leaf `0x15` with
+  `maxLeaf >= 0x15`, leaf `0x16` with `maxLeaf >= 0x16` (low 16-bit masked),
+  and emits accurate SDM leaf-`0x15` field names
+  (`leaf15_tsc_crystal_ratio_denominator`, `leaf15_tsc_crystal_ratio_numerator`,
+  `leaf15_core_crystal_clock_hz`). All `_xgetbv(0)` calls in v2 and v3 are
+  guarded by `CPUID.1:ECX.OSXSAVE[27]`; `ReadXsaveFeature` validates both
+  `GetEnabledXStateFeatures()` and post-read `GetXStateFeaturesMask()`.
+  Eliminated all 3 `C4100` warnings in `WriteExtendedSidecar`.
+- **Controller reliability:** Replaced 32-bit `GetTickCount()` with
+  `GetTickCount64()`; added fast-exit when the target process exits before hit
+  or on `HVSNAP_RECHECK_STEP_REFUSED`; synchronized freeze/handoff/thaw/release
+  and `ReleaseTargetForInterrupt()` under `g_CtrlLock` with exact per-TID
+  suspend tracking (`g_CtrlFrozenTids`) and `g_CtrlKeepParkStub` propagation.
+- **Unit tests & docs:** Added standalone C++ unit test suite
+  (`hvctl/test_hvsnap.cpp`, `hvctl/build-tests.cmd`) covering ABI layout,
+  `SvClassifyStepInstruction`, and real `WriteSnapshot` v2/v3 output & integrity
+  verification; updated `README.md`, `DOCUMENTATION.md`, `OUTPUT-FORMAT.md`,
+  and `V3.md`.
+
+**Verification:** `hvsnap.sys` (`/W4 /WX`, `/SignMode=Off`), `hvctl.exe` (`/W4`),
+`probe.exe`, and `test_hvsnap.exe` (`/W4`) all build with 0 warnings and 0
+errors; all C++ unit tests pass. Driver not signed or loaded in this step.
