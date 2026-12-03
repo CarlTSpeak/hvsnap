@@ -27,6 +27,8 @@
 //
 // See "VMCB Layout, Control Area"
 //
+#define SVM_INTERCEPT_MISC1_INTR        (1UL << 0)
+#define SVM_INTERCEPT_MISC1_NMI         (1UL << 1)
 #define SVM_INTERCEPT_MISC1_RDTSC       (1UL << 14)
 #define SVM_INTERCEPT_MISC1_CPUID       (1UL << 18)
 #define SVM_INTERCEPT_MISC1_MSR_PROT    (1UL << 28)

@@ -58,10 +58,11 @@
 // It occupies the former Reserved word (same size and offset): a driver built
 // before it zeroed that word, which reads as HVSNAP_RECHECK_UNCHANGED.
 //
-#define HVSNAP_RECHECK_UNCHANGED  0   // armed, and the frame is the same
-#define HVSNAP_RECHECK_MOVED      1   // the trap was moved (Changed is 1 too)
-#define HVSNAP_RECHECK_NOT_ARMED  2   // no trap installed: nothing to re-resolve
-#define HVSNAP_RECHECK_PARKED     3   // the target is already parked
+#define HVSNAP_RECHECK_UNCHANGED    0   // armed, and the frame is the same
+#define HVSNAP_RECHECK_MOVED        1   // the trap was moved (Changed is 1 too)
+#define HVSNAP_RECHECK_NOT_ARMED    2   // no trap installed: nothing to re-resolve
+#define HVSNAP_RECHECK_PARKED       3   // the target is already parked
+#define HVSNAP_RECHECK_STEP_REFUSED 4   // step-over refused an unsafe RFLAGS transfer (NewGpa holds the refused RIP)
 
 typedef struct _HVSNAP_RECHECK_REPLY
 {
@@ -155,19 +156,17 @@ typedef struct _HVSNAP_ARM_REQUEST
 //
 // Output for HVSNAP_IOCTL_QUERY.
 //
-// Legacy size (through StolenTsc) is HVSNAP_STATE_V1_SIZE: older controllers
-// may pass a buffer of that size; the driver fills the core fields then and
-// the measured segment bases only when the full struct fits.
+// Legacy size (through StolenTsc) is HVSNAP_STATE_V1_SIZE (56 bytes): older
+// controllers may pass a buffer of that size; the driver fills the core fields
+// then and the extended fields only when the caller's buffer covers them.
 //
-// HVSNAP_STATE_V2_SIZE is the size through HitCr8 (the "v2" generation: every
-// extended same-hit field before the descriptor-table tier). The driver gates
-// the tiers independently so every controller/driver generation pairing keeps
-// working: a v2 controller still receives the v2 extended fields against a v3
-// driver, and a v3 controller sees the descriptor-table fields zero (and can
-// detect that via the returned byte count) against a v2 driver.
+// HVSNAP_STATE_V2_SIZE is the size through HitCr8 (240 bytes, the "v2"
+// generation: every extended same-hit field before the descriptor-table tier).
+// Both prefix sizes are derived below from offsetof + sizeof so the driver
+// never writes past a caller-provided buffer and never truncates the last
+// field of a tier.
 //
-#define HVSNAP_STATE_V1_SIZE   48u
-#define HVSNAP_STATE_V2_SIZE   232u
+#include <stddef.h>
 typedef struct _HVSNAP_STATE
 {
     unsigned __int32 Active;        // non-zero while an ARM session is in effect
@@ -214,9 +213,9 @@ typedef struct _HVSNAP_STATE
     // including the hidden LDTR/TR base/limit/attributes). These are the
     // values SGDT/SIDT/SLDT/STR would have returned had the target executed
     // them at the frozen instruction. Selectors are 16-bit; limits 20-bit
-    // values stored 32-bit wide; attributes carry the VMCB segment-attrib
-    // encoding (bits: type(0-3), S(4), DPL(5-6), P(7), AVL(8), L(13),
-    // D/B(14), G(15)) for the descriptor-cache view.
+    // values stored 32-bit wide; attributes carry the AMD SVM VMCB 12-bit
+    // compacted segment-attribute encoding (AMD APM Vol 2 §15.5.1:
+    // bits type(0-3), S(4), DPL(5-6), P(7), AVL(8), L(9), D/B(10), G(11)).
     //
     unsigned __int64 HitGdtrBase;     // MEASURED GDTR base
     unsigned __int64 HitIdtrBase;     // MEASURED IDTR base
@@ -232,3 +231,8 @@ typedef struct _HVSNAP_STATE
     unsigned __int16 HitTrSelector;   // MEASURED TR selector (what STR returns)
     unsigned __int32 Reserved2;       // zero; keeps 8-byte struct alignment
 } HVSNAP_STATE, *PHVSNAP_STATE;
+
+#define HVSNAP_STATE_V1_SIZE \
+    ((unsigned __int32)(offsetof(HVSNAP_STATE, StolenTsc) + sizeof(((PHVSNAP_STATE)0)->StolenTsc)))
+#define HVSNAP_STATE_V2_SIZE \
+    ((unsigned __int32)(offsetof(HVSNAP_STATE, HitCr8) + sizeof(((PHVSNAP_STATE)0)->HitCr8)))
