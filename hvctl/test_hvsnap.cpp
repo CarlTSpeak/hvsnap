@@ -320,6 +320,11 @@ void TestStepDecoder()
         const unsigned char int2e[]     = { 0xCD, 0x2E };
         const unsigned char into_op[]   = { 0xCE };
         const unsigned char int1[]      = { 0xF1 };
+        const unsigned char movSs[]     = { 0x8E, 0xD0 };       // mov ss, ax (ModRM.reg=2)
+        const unsigned char movSsRex[]  = { 0x48, 0x8E, 0xD0 }; // rex.w mov ss, rax
+        const unsigned char movSsTrunc[]= { 0x8E };             // truncated ModRM at page end
+        const unsigned char movDs[]     = { 0x8E, 0xD8 };       // mov ds, ax (ModRM.reg=3 -> normal)
+        const unsigned char popSs32[]   = { 0x17 };             // 32-bit compat pop ss -> refuse
         CHECK(SvClassifyStepInstruction(syscall1, sizeof(syscall1), 1, &len) == HVSNAP_STEP_REFUSE && len == 2);
         CHECK(SvClassifyStepInstruction(syscall2, sizeof(syscall2), 1, &len) == HVSNAP_STEP_REFUSE && len == 3);
         CHECK(SvClassifyStepInstruction(sysret1,  sizeof(sysret1),  1, &len) == HVSNAP_STEP_REFUSE && len == 2);
@@ -332,6 +337,12 @@ void TestStepDecoder()
         CHECK(SvClassifyStepInstruction(int2e,    sizeof(int2e),    1, &len) == HVSNAP_STEP_REFUSE && len == 2);
         CHECK(SvClassifyStepInstruction(into_op,  sizeof(into_op),  1, &len) == HVSNAP_STEP_REFUSE && len == 1);
         CHECK(SvClassifyStepInstruction(int1,     sizeof(int1),     1, &len) == HVSNAP_STEP_REFUSE && len == 1);
+        CHECK(SvClassifyStepInstruction(movSs,     sizeof(movSs),     1, &len) == HVSNAP_STEP_REFUSE && len == 2);
+        CHECK(SvClassifyStepInstruction(movSsRex,  sizeof(movSsRex),  1, &len) == HVSNAP_STEP_REFUSE && len == 3);
+        CHECK(SvClassifyStepInstruction(movSsTrunc,sizeof(movSsTrunc),1, &len) == HVSNAP_STEP_REFUSE);
+        CHECK(SvClassifyStepInstruction(movDs,     sizeof(movDs),     1, &len) == HVSNAP_STEP_NORMAL);
+        CHECK(SvClassifyStepInstruction(popSs32,   sizeof(popSs32),   0, &len) == HVSNAP_STEP_REFUSE && len == 1);
+        CHECK(SvClassifyStepInstruction(popSs32,   sizeof(popSs32),   1, &len) == HVSNAP_STEP_NORMAL);
     }
 
     // Cross-page truncation & invalid length bounds must be refused

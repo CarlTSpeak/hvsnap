@@ -904,7 +904,8 @@ static bool WriteExt3Sidecar(const std::string& dir,
     unsigned family = (eax1 >> 8) & 0xF;
     unsigned extModel = (eax1 >> 16) & 0xF;   // EAX[19:16], NOT [15:12]
     unsigned extFamily = (eax1 >> 20) & 0xFF;
-    if (family == 0xF) { family += extFamily; model |= (extModel << 4); }
+    if (family == 0xF) { family += extFamily; }
+    if (family == 0x6 || family >= 0xF) { model |= (extModel << 4); }
 
     j << "  \"cpu_identity\": {\n";
     j << "    \"vendor\": \"" << JsonEscape(vendor) << "\",\n";

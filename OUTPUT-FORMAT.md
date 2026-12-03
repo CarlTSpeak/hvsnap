@@ -166,14 +166,15 @@ max_region_cap=none
 
 0x0 size=0x10000 state=FREE prot=NA(0x1) type=MAP allocbase=0x0
 0x7ffe76f67000 size=0x4000 state=RESERVE prot=---(0x0) type=IMG allocbase=0x7ffe76d00000
-0x1000000 size=0x8000 state=COMMIT prot=R(0x2) type=MAP allocbase=0x1000000 -> dumped[region_1000000_8000_R_MAP.bin]
+0x1000000 size=0x8000 state=COMMIT prot=R(0x2) type=MAP allocbase=0x1000000 -> dumped file=...\region_1000000_8000_R_MAP.bin
 
 regions_seen=627 regions_dumped=461 regions_skipped_over_cap=0 bytes_dumped=0x24371000
 ```
 
 Line grammar: `0x<base> size=0x<size> state=FREE|RESERVE|COMMIT
 prot=<label>(0x<numeric>) type=IMG|PRV|MAP allocbase=0x<allocbase>
-[-> dumped[<file>]]`. Only COMMIT rows carry `-> dumped[...]`.
+[-> dumped[ (unlocked)]|partial|SKIPPED(...) file=<path>]`. Only COMMIT rows
+carry `-> ... file=...`.
 `max_region_cap=none` — no cap, every committed region is dumped.
 
 ## 7. `snapshot.ext.json` — extended-state sidecar v2

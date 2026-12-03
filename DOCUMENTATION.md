@@ -62,10 +62,10 @@ riskiest kernel code (no in-kernel address-space walk, no disk I/O at high IRQL)
 1. `hvctl` resolves the target (`--pid`/`--name`, absolute `--rip` or
    `--module`+`--offset`), `VirtualAllocEx`'s a one-page **park stub**
    (`EB FE` = `jmp $`) in the target, and sends `ARM {pid, rip, parkStubVa}`.
-2. The driver (at `PASSIVE_LEVEL`) attaches to the target
+2. The driver (at `<= APC_LEVEL` under `g_TargetMutex`) attaches to the target
    (`KeStackAttachProcess`), reads its `CR3`, pins the target page
-   (`MmProbeAndLockPages`), translates the RIP to a guest-physical address
-   (`MmGetPhysicalAddress` — the identity-mapped NPT means GPA == SPA), **splits
+   (`MmProbeAndLockPages`), derives the guest-physical frame from the locked
+   MDL's PFN (the identity-mapped NPT means GPA == SPA), **splits
    the covering 2 MB NPT PDE into 4 KB PTEs**, and sets **No-Execute** on the one
    target leaf. A cross-core nested-TLB flush follows.
 3. When any thread of the target executes into that page, the CPU raises a
@@ -179,6 +179,8 @@ hvctl <freeze|snapshot|debug> --name <proc.exe> --module <mod.dll> --offset <0xN
 | `--when-size N` | operand width for `--when` (1/2/4/8, default 8) |
 | `--skip N` | skip the first N matching hits before freezing |
 | `--cloak` | hide the freeze gap from the target's RDTSC/RDTSCP (anti-timing) |
+| `--recheck-ms N` | poll `RECHECK` every N ms to follow COW frame changes during unpacking (default 250; 0 = off) |
+| `--recheck-failures N` | stop `RECHECK` polling after N consecutive failed calls (default 5; 0 = never) |
 | `--keep-frozen` | (snapshot) stay frozen after the dump (thaw on Enter) instead of auto-resuming |
 | `--terminate-after` | (snapshot) after the dump and a clean thaw, terminate the target process (`TerminateProcess`, waits up to 10 s and reports if the target did not exit) — for one-shot captures of dying / DRM-fragile processes |
 | `--no-ext3` | (snapshot) skip the v3 sidecar (`snapshot.ext3.json`); the v2 sidecar (`snapshot.ext.json`) is always written |
@@ -471,14 +473,17 @@ hvsnap\
                             #NPF + #DB handlers, IOCTL device, measured-state capture
     hvsnap.hpp            VMCB / SVM structures
     hvsnap_ioctl.h        shared IOCTL contract (driver + hvctl)
+    hvsnap_step_decode.h  pure x86-64/compat step-over instruction classifier
     x64.asm               SvLaunchVm / SvHandleVmExit linkage
     hvsnap.vcxproj / hvsnap.ruleset
   hvctl\                   user-mode controller (vendor-neutral)
     hvctl.cpp              CLI, arm/poll/suspend/thaw, freeze/snapshot/debug/trace modes
-    snapshot.cpp/.h        Pinscan-format snapshot + snapshot.ext.json sidecar
+    snapshot.cpp/.h        Pinscan-format snapshot + snapshot.ext.json / snapshot.ext3.json sidecars
     probe.cpp              standalone mapped/executable diagnostic (§6)
+    test_hvsnap.cpp        standalone C++ unit-test suite (ABI, decoder, snapshot output)
     build-hvctl.cmd        build script (VS2026 x64)
     build-probe.cmd
+    build-tests.cmd
   tools\                   sign-hvsnap.ps1 / load-hvsnap.ps1 / unload-hvsnap.ps1 / README.md
   upstream\SimpleSvm\, upstream\SimpleSvmHook\   pristine upstream references (not built)
 ```

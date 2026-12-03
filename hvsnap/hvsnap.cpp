@@ -971,6 +971,76 @@ SvWriteDrSlot (
     }
 }
 
+_IRQL_requires_same_
+static
+VOID
+SvRearmNptLeafIfLive (
+    VOID
+    )
+{
+    if ((InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0) ||
+        (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0))
+    {
+        return;
+    }
+
+    //
+    // Review follow-up (a), 2026-11-29: one read of the table, and NX
+    // goes back only on an entry that maps the target page. NX on a
+    // wrong leaf of the live table would fault an unrelated page,
+    // which the #NPF handler refuses and bugchecks on. A step-over
+    // whose leaf has moved in the meantime needs nothing: the leaf
+    // that replaced it was published with NX already set.
+    //
+    PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
+        InterlockedCompareExchangePointer(
+            reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
+    const UINT64 targetFrame =
+        ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
+    const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
+
+    if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
+    {
+        table->Entries[leaf].Fields.NoExecute = 1;
+    }
+}
+
+_IRQL_requires_same_
+static
+VOID
+SvRestoreDrStepIntercepts (
+    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData,
+    _In_ ULONG ProcessorIndex
+    )
+{
+    VpData->GuestVmcb.ControlArea.InterceptMisc1 =
+        (VpData->GuestVmcb.ControlArea.InterceptMisc1 & ~HVSNAP_DRSTEP_TEMP_MISC1_MASK) |
+        (g_StepState[ProcessorIndex].SavedInterceptMisc1 & HVSNAP_DRSTEP_TEMP_MISC1_MASK);
+    VpData->GuestVmcb.ControlArea.InterceptException =
+        (VpData->GuestVmcb.ControlArea.InterceptException & ~HVSNAP_DRSTEP_TEMP_EXCP_MASK) |
+        (g_StepState[ProcessorIndex].SavedInterceptException & HVSNAP_DRSTEP_TEMP_EXCP_MASK);
+}
+
+_IRQL_requires_same_
+static
+VOID
+SvAbortDrStepAndRearm (
+    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData,
+    _In_ ULONG ProcessorIndex
+    )
+{
+    const UINT8 slot = g_StepState[ProcessorIndex].DrSlot;
+
+    SvWriteDrSlot(slot, g_StepState[ProcessorIndex].SavedDr0);
+    VpData->GuestVmcb.StateSaveArea.Dr6 = g_StepState[ProcessorIndex].SavedDr6;
+    VpData->GuestVmcb.StateSaveArea.Dr7 = g_StepState[ProcessorIndex].SavedDr7;
+    SvRestoreDrStepIntercepts(VpData, ProcessorIndex);
+    g_StepState[ProcessorIndex].UseDr0 = FALSE;
+    g_StepState[ProcessorIndex].Stepping = FALSE;
+    SvRearmNptLeafIfLive();
+    VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
+}
+
 /*!
     @brief          Reads a guest general-purpose register by x86 encoding index.
 
@@ -1286,6 +1356,62 @@ SvHandleNestedPageFault (
     guestCr3 = VpData->GuestVmcb.StateSaveArea.Cr3;
     processorIndex = KeGetCurrentProcessorNumberEx(nullptr);
 
+    //
+    // Multicore DRn re-fault handling: if this core is mid DRn step-over on
+    // PUSHF*/POPF* and another core re-armed NX in the meantime, handle both
+    // cases before evaluating parkNow or classifying instructions:
+    //  - RIP == Dr0NextRip: PUSHF*/POPF* already retired; unwind the DRn step
+    //    cleanly and fall through to process the new instruction at nextRip.
+    //  - RIP != Dr0NextRip: PUSHF*/POPF* itself re-faulted before retiring;
+    //    re-clear NX and re-enter with the existing DRn step intact (never
+    //    touch RFLAGS.TF).
+    //
+    if ((processorIndex < HVSNAP_MAX_PROCESSORS) &&
+        (g_StepState[processorIndex].Stepping != FALSE) &&
+        (g_StepState[processorIndex].UseDr0 != FALSE))
+    {
+        if (guestRip == g_StepState[processorIndex].Dr0NextRip)
+        {
+            SvAbortDrStepAndRearm(VpData, processorIndex);
+        }
+        else
+        {
+            PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
+                InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
+            const UINT64 targetFrame =
+                ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
+            const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
+            if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
+            {
+                table->Entries[leaf].Fields.NoExecute = 0;
+            }
+            VpData->GuestVmcb.ControlArea.InterruptShadow |= 1ULL;
+            VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
+            return TRUE;
+        }
+    }
+
+    //
+    // Once a step-over refusal has been latched, never park or step again on
+    // this trap: ensure NX stays cleared and flush this core's TLB.
+    //
+    if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
+    {
+        PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
+            InterlockedCompareExchangePointer(
+                reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
+        const UINT64 targetFrame =
+            ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
+        const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
+        if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
+        {
+            table->Entries[leaf].Fields.NoExecute = 0;
+        }
+        VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
+        return TRUE;
+    }
+
     parkNow = FALSE;
     if ((guestRip == g_Target.TargetRip) &&
         ((guestCr3 & ~0xFFFULL) == (g_Target.TargetCr3 & ~0xFFFULL)))
@@ -1350,7 +1476,8 @@ SvHandleNestedPageFault (
             InterlockedCompareExchangePointer(
                 reinterpret_cast<PVOID volatile*>(&g_Target.MappedPageVa), nullptr, nullptr));
 
-        if ((table == nullptr) || (table->Entries[leaf].Fields.PageFrameNumber != targetFrame))
+        if ((table == nullptr) || (mappedPage == nullptr) ||
+            (table->Entries[leaf].Fields.PageFrameNumber != targetFrame))
         {
             VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
             return TRUE;
@@ -1359,22 +1486,96 @@ SvHandleNestedPageFault (
         //
         // Classify the instruction before choosing a step-over mechanism (Z's
         // 2026-12-01 hardware TF-leak finding; F's RE-Z-HVSNAP-TF-LEAK):
-        // - PUSHF*/POPF*: step using a DR0 execute breakpoint at (RIP+len)
-        //   with RFLAGS.TF untouched so the guest never observes a phantom TF.
-        // - SYSCALL/SYSRET/SYSENTER/SYSEXIT/IRET/INT* or truncated cross-page
-        //   prefix/escape: refuse cleanly (clear NX, drop Active, latch
-        //   StepRefused + RIP; never set TF or crash the guest).
+        // - Page-straddling fetch (instruction started on the preceding page and
+        //   spilled onto offset 0 of TargetPage): do not decode mappedPage +
+        //   (curRip & 0xFFF) (that would read the tail of TargetPage); step via
+        //   normal TF.
+        // - PUSHF*/POPF*: step using a free DR0..DR3 execute breakpoint at
+        //   (RIP+len) with RFLAGS.TF untouched so the guest never observes a
+        //   phantom TF.
+        // - SYSCALL/SYSRET/SYSENTER/SYSEXIT/IRET/INT*/MOV SS/POP SS, LOCK
+        //   PUSHF/POPF, truncated cross-page prefix/escape, non-canonical
+        //   nextRip, or all 4 DR slots in use: refuse cleanly (clear NX, drop
+        //   Active, latch StepRefused + RIP; never set TF or crash the guest).
         // - Ordinary instructions: standard RFLAGS.TF + interrupt shadow.
         //
         {
             const UINT64 curRip = VpData->GuestVmcb.StateSaveArea.Rip;
             const ULONG pageOffset = static_cast<ULONG>(curRip & (PAGE_SIZE - 1));
             const ULONGLONG avail = PAGE_SIZE - pageOffset;
+            const UINT64 curRipPage = curRip & ~(static_cast<UINT64>(PAGE_SIZE) - 1);
+            const UINT64 targetRipPage =
+                ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetRip)) &
+                ~(static_cast<UINT64>(PAGE_SIZE) - 1);
+            const BOOLEAN isTargetProc =
+                ((guestCr3 & ~0xFFFULL) == (g_Target.TargetCr3 & ~0xFFFULL));
+            const BOOLEAN isPageStraddle = (isTargetProc != FALSE)
+                ? (curRipPage != targetRipPage)
+                : ((pageOffset >= (PAGE_SIZE - 15u)) && ((faultGpa & 0xFC0ULL) == 0));
             const int is64Bit = ((VpData->GuestVmcb.StateSaveArea.CsAttrib & (1u << 9)) != 0) ? 1 : 0;
             unsigned int instrLen = 0;
-            const HVSNAP_STEP_KIND stepKind = (mappedPage != nullptr)
-                ? SvClassifyStepInstruction(mappedPage + pageOffset, avail, is64Bit, &instrLen)
-                : HVSNAP_STEP_NORMAL;
+            HVSNAP_STEP_KIND stepKind = (isPageStraddle != FALSE)
+                ? HVSNAP_STEP_NORMAL
+                : SvClassifyStepInstruction(mappedPage + pageOffset, avail, is64Bit, &instrLen);
+
+            if ((stepKind == HVSNAP_STEP_PUSHF || stepKind == HVSNAP_STEP_POPF) && instrLen > 0)
+            {
+                const UINT64 nextRip = curRip + instrLen;
+                const BOOLEAN nextRipCanonical =
+                    (static_cast<UINT64>((static_cast<INT64>(nextRip) << 16) >> 16) == nextRip);
+                const UINT64 savedDr7 = VpData->GuestVmcb.StateSaveArea.Dr7;
+                UINT8 drSlot = 0;
+                BOOLEAN foundFreeSlot = FALSE;
+                for (UINT8 candidate = 0; candidate < 4; ++candidate)
+                {
+                    if (((savedDr7 >> (candidate * 2u)) & 0x3ULL) == 0)
+                    {
+                        drSlot = candidate;
+                        foundFreeSlot = TRUE;
+                        break;
+                    }
+                }
+
+                if ((nextRipCanonical == FALSE) || (foundFreeSlot == FALSE))
+                {
+                    stepKind = HVSNAP_STEP_REFUSE;
+                }
+                else
+                {
+                    table->Entries[leaf].Fields.NoExecute = 0;
+                    if (g_StepState[processorIndex].Stepping == FALSE)
+                    {
+                        const UINT64 savedDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
+                        const UINT64 enableMask = 0x3ULL << (drSlot * 2u);
+                        const UINT64 rwLenMask = 0xFULL << (16u + (drSlot * 4u));
+
+                        g_StepState[processorIndex].DrSlot = drSlot;
+                        g_StepState[processorIndex].SavedDr0 = SvReadDrSlot(drSlot);
+                        g_StepState[processorIndex].SavedDr6 = savedDr6;
+                        g_StepState[processorIndex].SavedDr7 = savedDr7;
+                        g_StepState[processorIndex].SavedInterceptMisc1 =
+                            VpData->GuestVmcb.ControlArea.InterceptMisc1;
+                        g_StepState[processorIndex].SavedInterceptException =
+                            VpData->GuestVmcb.ControlArea.InterceptException;
+                        g_StepState[processorIndex].UseDr0 = TRUE;
+                        g_StepState[processorIndex].Dr0NextRip = nextRip;
+                        g_StepState[processorIndex].Stepping = TRUE;
+
+                        SvWriteDrSlot(drSlot, nextRip);
+                        // Clear sticky DR6 status bits before VMRUN so #DB exit
+                        // sees only debug events raised by this instruction.
+                        VpData->GuestVmcb.StateSaveArea.Dr6 = savedDr6 & ~0x0000E00FULL;
+                        // Enable local execute breakpoint on DR[drSlot] (L_n=1, bit10=1, R/W_n=00, LEN_n=00);
+                        // leave RFLAGS.TF completely unmodified. Also temporarily intercept INTR/NMI
+                        // and stack/execution faults so a pending interrupt or stack guard #PF cannot
+                        // escape with DR[drSlot] armed or NX cleared.
+                        VpData->GuestVmcb.StateSaveArea.Dr7 =
+                            (savedDr7 & ~(enableMask | rwLenMask)) | (1ULL << (drSlot * 2u)) | 0x400ULL;
+                        VpData->GuestVmcb.ControlArea.InterceptMisc1 |= HVSNAP_DRSTEP_TEMP_MISC1_MASK;
+                        VpData->GuestVmcb.ControlArea.InterceptException |= HVSNAP_DRSTEP_TEMP_EXCP_MASK;
+                    }
+                }
+            }
 
             if (stepKind == HVSNAP_STEP_REFUSE)
             {
@@ -1387,58 +1588,18 @@ SvHandleNestedPageFault (
                 return TRUE;
             }
 
-            table->Entries[leaf].Fields.NoExecute = 0;
-            if ((stepKind == HVSNAP_STEP_PUSHF || stepKind == HVSNAP_STEP_POPF) && instrLen > 0)
+            if (stepKind == HVSNAP_STEP_NORMAL)
             {
-                const UINT64 nextRip = curRip + instrLen;
-                if (g_StepState[processorIndex].Stepping == FALSE)
-                {
-                    const UINT64 savedDr7 = VpData->GuestVmcb.StateSaveArea.Dr7;
-                    UINT8 drSlot = 0;
-                    for (UINT8 candidate = 0; candidate < 4; ++candidate)
-                    {
-                        if (((savedDr7 >> (candidate * 2u)) & 0x3ULL) == 0)
-                        {
-                            drSlot = candidate;
-                            break;
-                        }
-                    }
-                    const UINT64 enableMask = 0x3ULL << (drSlot * 2u);
-                    const UINT64 rwLenMask = 0xFULL << (16u + (drSlot * 4u));
-
-                    g_StepState[processorIndex].DrSlot = drSlot;
-                    g_StepState[processorIndex].SavedDr0 = SvReadDrSlot(drSlot);
-                    g_StepState[processorIndex].SavedDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
-                    g_StepState[processorIndex].SavedDr7 = savedDr7;
-                    g_StepState[processorIndex].SavedInterceptMisc1 =
-                        VpData->GuestVmcb.ControlArea.InterceptMisc1;
-                    g_StepState[processorIndex].SavedInterceptException =
-                        VpData->GuestVmcb.ControlArea.InterceptException;
-                    g_StepState[processorIndex].UseDr0 = TRUE;
-                    g_StepState[processorIndex].Dr0NextRip = nextRip;
-                    g_StepState[processorIndex].Stepping = TRUE;
-
-                    SvWriteDrSlot(drSlot, nextRip);
-                    // Enable local execute breakpoint on DR[drSlot] (L_n=1, bit10=1, R/W_n=00, LEN_n=00);
-                    // leave RFLAGS.TF completely unmodified. Also temporarily intercept INTR/NMI
-                    // and stack/execution faults so a pending interrupt or stack guard #PF cannot
-                    // escape with DR[drSlot] armed or NX cleared.
-                    VpData->GuestVmcb.StateSaveArea.Dr7 =
-                        (savedDr7 & ~(enableMask | rwLenMask)) | (1ULL << (drSlot * 2u)) | 0x400ULL;
-                    VpData->GuestVmcb.ControlArea.InterceptMisc1 |= HVSNAP_DRSTEP_TEMP_MISC1_MASK;
-                    VpData->GuestVmcb.ControlArea.InterceptException |= HVSNAP_DRSTEP_TEMP_EXCP_MASK;
-                }
-            }
-            else
-            {
+                table->Entries[leaf].Fields.NoExecute = 0;
                 if (g_StepState[processorIndex].Stepping == FALSE)
                 {
                     //
                     // Review follow-up (c): only the fault that starts a step-over may
-                    // record the guest's TF. A re-fault while this core is stepping
-                    // would record our own TF and the #DB would then leave it set.
+                    // record the guest's TF and DR6. A re-fault while this core is
+                    // stepping would record our own TF and the #DB would leave it set.
                     //
                     g_StepState[processorIndex].UseDr0 = FALSE;
+                    g_StepState[processorIndex].SavedDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
                     g_StepState[processorIndex].GuestTfWasSet =
                         ((VpData->GuestVmcb.StateSaveArea.Rflags & RFLAGS_TF) != 0);
                 }
@@ -1466,75 +1627,6 @@ SvHandleNestedPageFault (
         VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
     }
     return TRUE;
-}
-
-_IRQL_requires_same_
-static
-VOID
-SvRearmNptLeafIfLive (
-    VOID
-    )
-{
-    if (InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0)
-    {
-        return;
-    }
-
-    //
-    // Review follow-up (a), 2026-11-29: one read of the table, and NX
-    // goes back only on an entry that maps the target page. NX on a
-    // wrong leaf of the live table would fault an unrelated page,
-    // which the #NPF handler refuses and bugchecks on. A step-over
-    // whose leaf has moved in the meantime needs nothing: the leaf
-    // that replaced it was published with NX already set.
-    //
-    PNESTED_PAGE_TABLE table = static_cast<PNESTED_PAGE_TABLE>(
-        InterlockedCompareExchangePointer(
-            reinterpret_cast<PVOID volatile*>(&g_Target.SplitTable), nullptr, nullptr));
-    const UINT64 targetFrame =
-        ReadULong64Acquire(reinterpret_cast<volatile UINT64*>(&g_Target.TargetGpa)) >> PAGE_SHIFT;
-    const ULONG leaf = ReadULongAcquire(reinterpret_cast<volatile ULONG*>(&g_Target.PtIndex));
-
-    if ((table != nullptr) && (table->Entries[leaf].Fields.PageFrameNumber == targetFrame))
-    {
-        table->Entries[leaf].Fields.NoExecute = 1;
-    }
-}
-
-_IRQL_requires_same_
-static
-VOID
-SvRestoreDrStepIntercepts (
-    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData,
-    _In_ ULONG ProcessorIndex
-    )
-{
-    VpData->GuestVmcb.ControlArea.InterceptMisc1 =
-        (VpData->GuestVmcb.ControlArea.InterceptMisc1 & ~HVSNAP_DRSTEP_TEMP_MISC1_MASK) |
-        (g_StepState[ProcessorIndex].SavedInterceptMisc1 & HVSNAP_DRSTEP_TEMP_MISC1_MASK);
-    VpData->GuestVmcb.ControlArea.InterceptException =
-        (VpData->GuestVmcb.ControlArea.InterceptException & ~HVSNAP_DRSTEP_TEMP_EXCP_MASK) |
-        (g_StepState[ProcessorIndex].SavedInterceptException & HVSNAP_DRSTEP_TEMP_EXCP_MASK);
-}
-
-_IRQL_requires_same_
-static
-VOID
-SvAbortDrStepAndRearm (
-    _Inout_ PVIRTUAL_PROCESSOR_DATA VpData,
-    _In_ ULONG ProcessorIndex
-    )
-{
-    const UINT8 slot = g_StepState[ProcessorIndex].DrSlot;
-
-    SvWriteDrSlot(slot, g_StepState[ProcessorIndex].SavedDr0);
-    VpData->GuestVmcb.StateSaveArea.Dr6 = g_StepState[ProcessorIndex].SavedDr6;
-    VpData->GuestVmcb.StateSaveArea.Dr7 = g_StepState[ProcessorIndex].SavedDr7;
-    SvRestoreDrStepIntercepts(VpData, ProcessorIndex);
-    g_StepState[ProcessorIndex].UseDr0 = FALSE;
-    g_StepState[ProcessorIndex].Stepping = FALSE;
-    SvRearmNptLeafIfLive();
-    VpData->GuestVmcb.ControlArea.TlbControl = SVM_TLB_CONTROL_FLUSH_ALL;
 }
 
 /*!
@@ -1595,8 +1687,7 @@ SvHandleDebugException (
             }
             if (guestDr6Bits != 0)
             {
-                VpData->GuestVmcb.StateSaveArea.Dr6 =
-                    ourBp ? (curDr6 & ~dr6SlotBit) : curDr6;
+                VpData->GuestVmcb.StateSaveArea.Dr6 = savedDr6 | guestDr6Bits;
                 reflectToGuest = TRUE;
             }
             else
@@ -1606,7 +1697,11 @@ SvHandleDebugException (
         }
         else if (g_StepState[processorIndex].GuestTfWasSet == FALSE)
         {
+            const UINT64 curDr6 = VpData->GuestVmcb.StateSaveArea.Dr6;
+            const UINT64 savedDr6 = g_StepState[processorIndex].SavedDr6;
             VpData->GuestVmcb.StateSaveArea.Rflags &= ~static_cast<UINT64>(RFLAGS_TF);
+            VpData->GuestVmcb.StateSaveArea.Dr6 =
+                (curDr6 & ~0x4000ULL) | (savedDr6 & 0x4000ULL);
         }
 
         SvRearmNptLeafIfLive();
@@ -2148,14 +2243,16 @@ SvArmNptTrap (
     // RDTSC/RDTSCP intercept on every core. TargetCr3 (published above) gates
     // the correction. StolenTsc starts at 0; DISARM folds each freeze's gap in.
     //
-    if (CloakTsc != FALSE &&
-        InterlockedCompareExchange(&g_Target.CloakActive, 1, 0) == 0)
+    if (CloakTsc != FALSE)
     {
         g_Target.CloakPid = Pid;
-        InterlockedExchange64(&g_Target.StolenTsc, 0);
-        InterlockedExchange64(&g_Target.ParkTsc, 0);
-        SvEnableTscCloakAllProcessors();
-        SvDebugPrint("TSC cloak ON: cr3=0x%llx\n", cr3);
+        if (InterlockedCompareExchange(&g_Target.CloakActive, 1, 0) == 0)
+        {
+            InterlockedExchange64(&g_Target.StolenTsc, 0);
+            InterlockedExchange64(&g_Target.ParkTsc, 0);
+            SvEnableTscCloakAllProcessors();
+            SvDebugPrint("TSC cloak ON: cr3=0x%llx\n", cr3);
+        }
     }
 
     SvDebugPrint("ARM NPT: pid=%llu rip=0x%llx gpa=0x%llx cr3=0x%llx parkStub=0x%llx\n",
@@ -2390,12 +2487,6 @@ SvRecheckNptTrap (
     {
         return STATUS_DEVICE_NOT_READY;
     }
-    if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
-    {
-        Reply->NewGpa = g_Target.StepRefusedRip;
-        Reply->State = HVSNAP_RECHECK_STEP_REFUSED;
-        return STATUS_SUCCESS;              // step-over refused an unsafe RFLAGS transfer
-    }
     if (InterlockedCompareExchange(&g_Target.NptArmed, 1, 1) == 0)
     {
         Reply->State = HVSNAP_RECHECK_NOT_ARMED;
@@ -2404,7 +2495,13 @@ SvRecheckNptTrap (
     if (InterlockedCompareExchange(&g_Target.Hit, 1, 1) != 0)
     {
         Reply->State = HVSNAP_RECHECK_PARKED;
-        return STATUS_SUCCESS;              // already parked: leave it alone
+        return STATUS_SUCCESS;              // already parked: always report parked first
+    }
+    if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
+    {
+        Reply->NewGpa = g_Target.StepRefusedRip;
+        Reply->State = HVSNAP_RECHECK_STEP_REFUSED;
+        return STATUS_SUCCESS;              // step-over refused an unsafe RFLAGS transfer
     }
     if (InterlockedCompareExchange(&g_RecheckBusy, 1, 0) != 0)
     {
@@ -2460,31 +2557,32 @@ SvRecheckNptTrap (
     if (newGpa == g_Target.TargetGpa)
     {
         Reply->NewGpa = newGpa;
-        if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
+        if (InterlockedCompareExchange(&g_Target.Hit, 1, 1) != 0)
+        {
+            Reply->State = HVSNAP_RECHECK_PARKED;
+        }
+        else if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
         {
             Reply->NewGpa = g_Target.StepRefusedRip;
             Reply->State = HVSNAP_RECHECK_STEP_REFUSED;
-        }
-        else if (InterlockedCompareExchange(&g_Target.Hit, 1, 1) != 0)
-        {
-            Reply->State = HVSNAP_RECHECK_PARKED;
         }
         goto Abort;                          // unchanged: release the new pin
     }
 
     //
     // A park or refused step may have raced in while we resolved; re-check before moving.
+    // Always prioritize Hit over StepRefused so a parked target is never reported as refused.
     //
-    if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
-    {
-        Reply->NewGpa = g_Target.StepRefusedRip;
-        Reply->State = HVSNAP_RECHECK_STEP_REFUSED;
-        goto Abort;
-    }
     if (InterlockedCompareExchange(&g_Target.Hit, 1, 1) != 0)
     {
         Reply->NewGpa = newGpa;
         Reply->State = HVSNAP_RECHECK_PARKED;
+        goto Abort;
+    }
+    if (InterlockedCompareExchange(&g_Target.StepRefused, 1, 1) != 0)
+    {
+        Reply->NewGpa = g_Target.StepRefusedRip;
+        Reply->State = HVSNAP_RECHECK_STEP_REFUSED;
         goto Abort;
     }
 
@@ -2723,7 +2821,10 @@ SvTraceStop (
 {
     if (InterlockedCompareExchange(&g_Trace.Enabled, 0, 1) == 1)
     {
-        SvFlushNestedTlbAllProcessors();       // round-trip every core; belt & suspenders
+        if (g_SharedVpData != nullptr)
+        {
+            SvFlushNestedTlbAllProcessors();       // round-trip every core; belt & suspenders
+        }
     }
     if (g_Trace.Ring != nullptr)
     {
@@ -4581,7 +4682,10 @@ SvDispatchDeviceControl (
             ExAcquireFastMutex(&g_TargetMutex);
             status = SvRecheckNptTrap(reply);
             ExReleaseFastMutex(&g_TargetMutex);
-            information = sizeof(HVSNAP_RECHECK_REPLY);
+            if (NT_SUCCESS(status))
+            {
+                information = sizeof(HVSNAP_RECHECK_REPLY);
+            }
         }
         else
         {

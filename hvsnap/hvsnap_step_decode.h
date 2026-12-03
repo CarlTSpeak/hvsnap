@@ -117,6 +117,28 @@ SvClassifyStepInstruction (
         if (OutInstrLen != 0) { *OutInstrLen = pos + 1u; }
         return HVSNAP_STEP_REFUSE;
     }
+    if (op == 0x17u && Is64BitMode == 0)
+    {
+        // 32-bit compatibility mode POP SS creates an interrupt/TF shadow that
+        // suppresses #DB across the following instruction.
+        if (OutInstrLen != 0) { *OutInstrLen = pos + 1u; }
+        return HVSNAP_STEP_REFUSE;
+    }
+    if (op == 0x8Eu)
+    {
+        // MOV Sreg, r/m16: refuse MOV SS (ModRM.reg == 2) or truncated ModRM
+        // at page end because MOV SS suppresses #DB across the next instruction.
+        if (pos + 1u >= maxLen)
+        {
+            return HVSNAP_STEP_REFUSE;
+        }
+        if (((Bytes[pos + 1u] >> 3) & 0x7u) == 2u)
+        {
+            if (OutInstrLen != 0) { *OutInstrLen = pos + 2u; }
+            return HVSNAP_STEP_REFUSE;
+        }
+        return HVSNAP_STEP_NORMAL;
+    }
     if (op == 0xCDu)
     {
         if (OutInstrLen != 0) { *OutInstrLen = (pos + 2u <= maxLen) ? (pos + 2u) : maxLen; }

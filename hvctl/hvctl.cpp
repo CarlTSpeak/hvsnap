@@ -682,8 +682,12 @@ int wmain(int argc, wchar_t** argv)
     // --- open the target (unless we already own the launched handle) ---
     if (!launched)
     {
-        const DWORD access = PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
-                             PROCESS_QUERY_INFORMATION;
+        DWORD access = PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                       PROCESS_QUERY_INFORMATION | SYNCHRONIZE;
+        if (opt.TerminateAfter)
+        {
+            access |= PROCESS_TERMINATE;
+        }
         proc = OpenProcess(access, FALSE, pid);
         if (proc == nullptr)
         {
@@ -1000,13 +1004,40 @@ int wmain(int argc, wchar_t** argv)
                     absorb(st, ret);
                     break;
                 }
-                if (st.Active == 0 && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0)
+                if (st.Active == 0)
                 {
-                    DWORD exitCode = 0;
-                    GetExitCodeProcess(proc, &exitCode);
-                    wprintf(L"[!] Target process (pid %lu) exited with code 0x%lx before hitting RIP 0x%llx.\n",
-                            pid, exitCode, rip);
-                    goto cleanup;
+                    if (WaitForSingleObject(proc, 0) == WAIT_OBJECT_0)
+                    {
+                        DWORD exitCode = 0;
+                        GetExitCodeProcess(proc, &exitCode);
+                        wprintf(L"[!] Target process (pid %lu) exited with code 0x%lx before hitting RIP 0x%llx.\n",
+                                pid, exitCode, rip);
+                        goto cleanup;
+                    }
+                    // Even with --recheck-ms 0, a one-shot RECHECK lets us surface
+                    // HVSNAP_RECHECK_STEP_REFUSED immediately instead of waiting out --timeout.
+                    HVSNAP_RECHECK_REPLY rcs{};
+                    DWORD rcsRet = 0;
+                    if (DeviceIoControl(dev, HVSNAP_IOCTL_RECHECK, nullptr, 0, &rcs, sizeof(rcs), &rcsRet, nullptr) &&
+                        rcs.State == HVSNAP_RECHECK_STEP_REFUSED)
+                    {
+                        HVSNAP_STATE chk{};
+                        DWORD chkRet = 0;
+                        if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &chk, sizeof(chk), &chkRet, nullptr) &&
+                            chk.Hit != 0)
+                        {
+                            st = chk;
+                            hit = true;
+                            absorb(st, chkRet);
+                            break;
+                        }
+                        if (chk.ParkedCount != 0) { keepParkStub = true; }
+                        wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
+                                L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
+                                rcs.NewGpa);
+                        rc = 3;
+                        goto cleanup;
+                    }
                 }
             }
             if (recheckUsable && GetTickCount64() >= nextRecheck)
@@ -1073,6 +1104,17 @@ int wmain(int argc, wchar_t** argv)
                     recheckFailures = 0;
                     if (rcp.State == HVSNAP_RECHECK_STEP_REFUSED)
                     {
+                        HVSNAP_STATE chk{};
+                        DWORD chkRet = 0;
+                        if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &chk, sizeof(chk), &chkRet, nullptr) &&
+                            chk.Hit != 0)
+                        {
+                            st = chk;
+                            hit = true;
+                            absorb(st, chkRet);
+                            break;
+                        }
+                        if (chk.ParkedCount != 0) { keepParkStub = true; }
                         wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
                                 L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
                                 rcp.NewGpa);
@@ -1140,11 +1182,24 @@ int wmain(int argc, wchar_t** argv)
             }
             else if (rcf.State == HVSNAP_RECHECK_STEP_REFUSED)
             {
-                wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
-                        L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
-                        rcf.NewGpa);
-                rc = 3;
-                goto cleanup;
+                HVSNAP_STATE chk{};
+                DWORD chkRet = 0;
+                if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &chk, sizeof(chk), &chkRet, nullptr) &&
+                    chk.Hit != 0)
+                {
+                    st = chk;
+                    hit = true;
+                    absorb(st, chkRet);
+                }
+                else
+                {
+                    if (chk.ParkedCount != 0) { keepParkStub = true; }
+                    wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
+                            L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
+                            rcf.NewGpa);
+                    rc = 3;
+                    goto cleanup;
+                }
             }
             else if (rcf.Changed != 0 || rcf.State == HVSNAP_RECHECK_PARKED)
             {
@@ -1562,6 +1617,7 @@ cleanup:
     if (launched && rc != 0 && proc != nullptr && !armed)
     {
         wprintf(releasedWithoutHit ? L"[!] Terminating launched target (released without a snapshot).\n"
+                : (rc == 3) ? L"[!] Terminating launched target (step-over refused).\n"
                 : (snapshotMode && !snapshotOk) ? L"[!] Terminating launched target (snapshot write failed).\n"
                 : L"[!] Terminating launched target (setup failed before freeze).\n");
         TerminateProcess(proc, 1);
