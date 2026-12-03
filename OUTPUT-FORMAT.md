@@ -215,8 +215,9 @@ builds since 2026-11-09 (older captures lack them — additive evolution).
 
 ## 8. `snapshot.ext3.json` — extended-state sidecar v3
 
-Schema `slf.hvtrace.snapshot-ext.v3`. A **separate** file (v2 emission is
-unchanged). Written last — its `integrity` section hashes every other file.
+Schema `slf.hvtrace.snapshot-ext.v3`. A **separate** file (the v2 schema ID
+`slf.hvtrace.snapshot-ext.v2` is unchanged). Written last — its `integrity`
+section hashes every file emitted by this capture.
 Skip with `--no-ext3`. Requires a v3 driver for `descriptor_tables`; every
 other section is user-mode-only and always emitted. Values below are
 **illustrative** (this section postdates the reference capture).

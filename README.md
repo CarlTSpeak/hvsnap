@@ -32,7 +32,7 @@ read exactly those.)*
   (leaf-0 vendor string), TSC calibration leaves, descriptor tables
   (GDTR/IDTR/LDTR/TR at the park event — SGDT/SIDT/SLDT/STR ground truth),
   XSAVE upper state (YMM halves, k-masks, ZMM), and a sha256 integrity list
-  of every file emitted by this capture. v2 emission is untouched; `--no-ext3`
+  of every file emitted by this capture. The v2 schema ID is unchanged; `--no-ext3`
   skips it. Hardware-validated on AMD Ryzen 9 5950X since 2026-11-13 (`V3.md`).
 - **Debugger hand-off** (`debug` / `--handoff`) — leaves the thread suspended
   exactly at the RIP with the trap removed, for x64dbg/WinDbg attach.
