@@ -492,5 +492,15 @@ loaded, not run; no machine has slept or resumed with this driver.
   and `V3.md`.
 
 **Verification:** `hvsnap.sys` (`/W4 /WX`, `/SignMode=Off`), `hvctl.exe` (`/W4`),
-`probe.exe`, and `test_hvsnap.exe` (`/W4`) all build with 0 warnings and 0
+`probe.exe`, and `test_hvsnap.exe` (`/W4 /WX`) all build with 0 warnings and 0
 errors; all C++ unit tests pass. Driver not signed or loaded in this step.
+
+**Passive v2 SLF-reader contract alignment (C's review of `094fbec`):**
+- Sample `created_utc` once in `WriteSnapshot` and write the identical
+  timestamp to `hvtrace.json`, `snapshot.ext.json`, and `snapshot.ext3.json`
+  (eliminating 1-second split rejections by SLF v2 readers).
+- Omit `cpuid.xcr0` when unavailable instead of emitting `"xcr0": null`, and
+  omit optional v2 `cpuid` leaf fields (`brand`, `leaf1_*`, `leaf7_*`,
+  `leafD_eax`) when `maxLeaf`/`maxExtLeaf` prevents enumerating them while
+  preserving genuine all-zero enumerated results.
+- Use exact `dumped(unlocked)` spelling in `OUTPUT-FORMAT.md`.

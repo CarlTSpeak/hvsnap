@@ -444,8 +444,26 @@ void TestSnapshotOutput()
     CHECK(IsValidJson(extJson));
     CHECK(IsValidJson(ext3Json));
 
+    // Verify one shared created_utc timestamp across hvtrace.json, snapshot.ext.json, and snapshot.ext3.json
+    auto extractCreatedUtc = [](const std::string& json) -> std::string {
+        const std::string key = "\"created_utc\": \"";
+        size_t pos = json.find(key);
+        if (pos == std::string::npos) { return std::string(); }
+        pos += key.size();
+        size_t end = json.find('"', pos);
+        if (end == std::string::npos) { return std::string(); }
+        return json.substr(pos, end - pos);
+    };
+    std::string tsHvtrace = extractCreatedUtc(hvtraceJson);
+    std::string tsExt     = extractCreatedUtc(extJson);
+    std::string tsExt3    = extractCreatedUtc(ext3Json);
+    CHECK(!tsHvtrace.empty());
+    CHECK(tsHvtrace == tsExt);
+    CHECK(tsHvtrace == tsExt3);
+
     // Verify schema IDs, descriptor table fields, and corrected leaf15 names
     CHECK(extJson.find("\"slf.hvtrace.snapshot-ext.v2\"") != std::string::npos);
+    CHECK(extJson.find("\"xcr0\": null") == std::string::npos);
     CHECK(ext3Json.find("\"slf.hvtrace.snapshot-ext.v3\"") != std::string::npos);
     CHECK(ext3Json.find("\"0xfffff80011223000\"") != std::string::npos);
     CHECK(ext3Json.find("\"0x8b\"") != std::string::npos);
@@ -517,6 +535,24 @@ void TestSnapshotOutput()
                                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false,
                                     absentDt, true);
         CHECK(!okFail);
+    }
+
+    // 5) When control_state has CR4.OSXSAVE=0, v2 cpuid must OMIT xcr0 (never emit null)
+    {
+        Ext3DescriptorTables absentDt{};
+        bool okNoXcr0 = WriteSnapshot(pi.hProcess, pi.dwProcessId, pi.dwThreadId, fakeRip,
+                                      outDir, "noxcr0",
+                                      0x0, 0x123000, true,
+                                      0x80050031ULL, 0x0, 0x1a0000ULL, 0x006f8ULL /* OSXSAVE bit 18 = 0 */,
+                                      0xd01ULL, true,
+                                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false,
+                                      absentDt, false);
+        CHECK(okNoXcr0);
+        std::string noXcr0Dir = outDir + "\\snapshot_full_noxcr0_000_rip140001234";
+        std::string noXcr0Ext;
+        CHECK(ReadWholeFile(noXcr0Dir + "\\snapshot.ext.json", noXcr0Ext));
+        CHECK(IsValidJson(noXcr0Ext));
+        CHECK(noXcr0Ext.find("\"xcr0\"") == std::string::npos);
     }
 
     TerminateProcess(pi.hProcess, 0);

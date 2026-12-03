@@ -173,7 +173,7 @@ regions_seen=627 regions_dumped=461 regions_skipped_over_cap=0 bytes_dumped=0x24
 
 Line grammar: `0x<base> size=0x<size> state=FREE|RESERVE|COMMIT
 prot=<label>(0x<numeric>) type=IMG|PRV|MAP allocbase=0x<allocbase>
-[-> dumped[ (unlocked)]|partial|SKIPPED(...) file=<path>]`. Only COMMIT rows
+[-> dumped|dumped(unlocked)|partial|SKIPPED(...) file=<path>]`. Only COMMIT rows
 carry `-> ... file=...`.
 `max_region_cap=none` — no cap, every committed region is dumped.
 

@@ -395,6 +395,7 @@ bool ResolveModuleForAddress(DWORD pid, unsigned long long addr,
 bool WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
                        unsigned long long targetRip, const std::string& dir,
                        const std::string& tag, const std::string& prefix,
+                       const std::string& createdUtc,
                        std::vector<std::string>& emittedFiles)
 {
     std::string image = QueryImagePath(hProc);
@@ -405,7 +406,7 @@ bool WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
     std::ostringstream j;
     j << "{\n";
     j << "  \"hvtrace_version\": \"" << HVSNAP_SNAPSHOT_VERSION "\",\n";
-    j << "  \"created_utc\": \"" << IsoTimestampUtc() << "\",\n";
+    j << "  \"created_utc\": \"" << createdUtc << "\",\n";
     j << "  \"target\": {\n";
     j << "    \"pid\": " << (unsigned)pid << ",\n";
     j << "    \"image\": \"" << JsonEscape(image) << "\",\n";
@@ -461,6 +462,7 @@ bool WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
 
 bool WriteExtendedSidecar(DWORD hitTid,
                           unsigned long long targetRip, const std::string& dir,
+                          const std::string& createdUtc,
                           const CONTEXT& parkedCtx,
                           unsigned long long mFsBase, unsigned long long mGsBase, bool haveBases,
                           unsigned long long mCr0, unsigned long long mCr2, unsigned long long mCr3,
@@ -477,7 +479,7 @@ bool WriteExtendedSidecar(DWORD hitTid,
     std::ostringstream j;
     j << "{\n";
     j << "  \"schema\": \"" << HVSNAP_EXT_SIDECAR_SCHEMA << "\",\n";
-    j << "  \"created_utc\": \"" << IsoTimestampUtc() << "\",\n";
+    j << "  \"created_utc\": \"" << createdUtc << "\",\n";
     j << "  \"freeze_rip\": \"" << Hex(targetRip) << "\",\n";
     j << "  \"hit_tid\": " << (unsigned)hitTid << ",\n";
 
@@ -634,28 +636,38 @@ bool WriteExtendedSidecar(DWORD hitTid,
             memcpy(brand + 16, info, 16);
             __cpuid(info, 0x80000004);
             memcpy(brand + 32, info, 16);
+            brand[48] = 0;
+            j << "    \"brand\": \"" << JsonEscape(brand) << "\",\n";
         }
-        brand[48] = 0;
-        j << "    \"brand\": \"" << JsonEscape(brand) << "\",\n";
-        if (maxLeaf >= 1u) { __cpuid(info, 1); } else { memset(info, 0, sizeof(info)); }
-        j << "    \"leaf1_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
-        j << "    \"leaf1_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
-        j << "    \"leaf1_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
-        if (maxLeaf >= 7u) { __cpuidex(info, 7, 0); } else { memset(info, 0, sizeof(info)); }
-        j << "    \"leaf7_ebx\": \"" << Hex((unsigned long long)(unsigned)info[1]) << "\",\n";
-        j << "    \"leaf7_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
-        j << "    \"leaf7_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
-        if (maxLeaf >= 0xDu) { __cpuidex(info, 0xd, 0); } else { memset(info, 0, sizeof(info)); }
-        j << "    \"leafD_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
-        // XCR0 via xgetbv (available only when host CPUID.1:ECX.OSXSAVE[27] is set).
+        // Only emit optional CPUID leaf fields when maxLeaf permits enumerating
+        // that leaf (keep genuine all-zero results; omit unenumerated leaves
+        // rather than writing zero placeholders).
+        if (maxLeaf >= 1u)
+        {
+            __cpuid(info, 1);
+            j << "    \"leaf1_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
+            j << "    \"leaf1_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
+            j << "    \"leaf1_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
+        }
+        if (maxLeaf >= 7u)
+        {
+            __cpuidex(info, 7, 0);
+            j << "    \"leaf7_ebx\": \"" << Hex((unsigned long long)(unsigned)info[1]) << "\",\n";
+            j << "    \"leaf7_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
+            j << "    \"leaf7_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
+        }
+        if (maxLeaf >= 0xDu)
+        {
+            __cpuidex(info, 0xd, 0);
+            j << "    \"leafD_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
+        }
+        // XCR0 via xgetbv (available only when host CPUID.1:ECX.OSXSAVE[27] is
+        // set and guest CR4.OSXSAVE is set or control state is absent). Omit
+        // the field when unavailable so v2 readers never see cpuid.xcr0: null.
         if (HostHasOsXsave() && (((mCr4 >> 18) & 1) || haveControl == false))
         {
             unsigned long long xcr0 = _xgetbv(0);
             j << "    \"xcr0\": \"" << Hex(xcr0) << "\",\n";
-        }
-        else
-        {
-            j << "    \"xcr0\": null,\n";
         }
         j << "    \"provenance\": \"host_cpu_enumeration\",\n";
         j << "    \"note\": \"CPU facts enumerated on the same logical processors the guest runs on; distinct from same-hit register state\"\n";
@@ -875,13 +887,14 @@ static std::string BytesToHex(const unsigned char* p, size_t n)
 static bool WriteExt3Sidecar(const std::string& dir,
                              unsigned long long targetRip,
                              DWORD hitTid,
+                             const std::string& createdUtc,
                              const Ext3DescriptorTables& dt,
                              const std::vector<std::string>& emittedFiles)
 {
     std::ostringstream j;
     j << "{\n";
     j << "  \"schema\": \"slf.hvtrace.snapshot-ext.v3\",\n";
-    j << "  \"created_utc\": \"" << IsoTimestampUtc() << "\",\n";
+    j << "  \"created_utc\": \"" << createdUtc << "\",\n";
     j << "  \"freeze_rip\": \"" << Hex(targetRip) << "\",\n";
     j << "  \"hit_tid\": " << (unsigned)hitTid << ",\n";
 
@@ -1417,14 +1430,17 @@ bool WriteSnapshot(HANDLE hProc,
         allWritesOk = false;
     }
 
+    // Sample one capture timestamp shared by every identity-bearing metadata/sidecar file.
+    const std::string createdUtc = IsoTimestampUtc();
+
     // --- 5. hvtrace.json provenance (pid, image, module+offset, timestamp, version) ---
-    if (!WriteSnapshotJson(hProc, targetPid, hitTid, targetRip, dir, tag, prefix, emittedFiles))
+    if (!WriteSnapshotJson(hProc, targetPid, hitTid, targetRip, dir, tag, prefix, createdUtc, emittedFiles))
     {
         allWritesOk = false;
     }
 
     // --- 6. snapshot.ext.json: versioned extended-state sidecar ---
-    if (!WriteExtendedSidecar(hitTid, targetRip, dir, ctx,
+    if (!WriteExtendedSidecar(hitTid, targetRip, dir, createdUtc, ctx,
                               measuredFsBase, measuredGsBase, haveMeasuredBases,
                               measuredCr0, measuredCr2, measuredCr3, measuredCr4,
                               measuredEfer, haveMeasuredControl,
@@ -1448,7 +1464,7 @@ bool WriteSnapshot(HANDLE hProc,
     //     integrity section hashes every file emitted by this snapshot. ---
     if (writeExt3)
     {
-        if (!WriteExt3Sidecar(dir, targetRip, hitTid, descriptorTables, emittedFiles))
+        if (!WriteExt3Sidecar(dir, targetRip, hitTid, createdUtc, descriptorTables, emittedFiles))
         {
             DeleteFileA((dir + "\\snapshot.ext3.json").c_str());
             return false;
