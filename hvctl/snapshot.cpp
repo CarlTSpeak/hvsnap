@@ -116,50 +116,92 @@ std::string RegionTypeToString(unsigned long type)
     return (type == MEM_IMAGE) ? "IMG" : (type == MEM_PRIVATE) ? "PRV" : "MAP";
 }
 
-void EnsureDirectoryExists(const std::string& path)
+bool EnsureDirectoryExists(const std::string& path)
 {
-    if (CreateDirectoryA(path.c_str(), nullptr) != 0) { return; }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) { return; }
+    if (CreateDirectoryA(path.c_str(), nullptr) != 0) { return true; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { return true; }
     fprintf(stderr, "[!] CreateDirectory failed for '%s' err=%lu\n", path.c_str(), GetLastError());
+    return false;
 }
 
 bool WriteTextFile(const std::string& path, const std::string& text)
 {
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || f == nullptr) { return false; }
-    fwrite(text.data(), 1, text.size(), f);
-    fclose(f);
-    return true;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || f == nullptr)
+    {
+        fprintf(stderr, "[!] Failed to open '%s' for writing.\n", path.c_str());
+        return false;
+    }
+    bool ok = (text.empty() || fwrite(text.data(), 1, text.size(), f) == text.size());
+    if (fclose(f) != 0) { ok = false; }
+    if (!ok)
+    {
+        fprintf(stderr, "[!] Failed to write or close '%s'.\n", path.c_str());
+    }
+    return ok;
 }
 
-// Chunked cross-process dump. Returns true only if the full size was captured.
-// (Mirrors utils.cpp:DumpMemoryToBinary with PIN_SafeCopy -> ReadProcessMemory.)
-bool DumpMemoryToBinary(HANDLE hProc, const std::string& path, unsigned long long start, size_t size)
+bool HostHasOsXsave()
 {
+    int id[4] = {};
+    __cpuid(id, 0);
+    if ((unsigned)id[0] < 1u) { return false; }
+    int l1[4] = {};
+    __cpuid(l1, 1);
+    return (((unsigned)l1[2] >> 27) & 1u) != 0;
+}
+
+// Chunked cross-process dump. Returns true only if the full size was captured
+// and flushed cleanly to disk. If outDiskError is non-null, sets *outDiskError
+// when opening/writing/closing the output file fails (distinguishing local I/O
+// failure from an unreadable target page).
+// (Mirrors utils.cpp:DumpMemoryToBinary with PIN_SafeCopy -> ReadProcessMemory.)
+bool DumpMemoryToBinary(HANDLE hProc, const std::string& path, unsigned long long start, size_t size,
+                        bool* outFileCreated = nullptr, bool* outDiskError = nullptr)
+{
+    if (outFileCreated != nullptr) { *outFileCreated = false; }
+    if (outDiskError != nullptr) { *outDiskError = false; }
+
     FILE* f = nullptr;
     if (fopen_s(&f, path.c_str(), "wb") != 0 || f == nullptr)
     {
         fprintf(stderr, "[!] Failed to open %s for memory dump.\n", path.c_str());
+        if (outDiskError != nullptr) { *outDiskError = true; }
         return false;
     }
+    if (outFileCreated != nullptr) { *outFileCreated = true; }
 
     const size_t CHUNK = 65536;
     std::vector<uint8_t> buf(CHUNK);
     size_t remaining = size;
     unsigned long long cur = start;
+    bool writeErr = false;
 
     while (remaining > 0)
     {
         size_t toRead = remaining < CHUNK ? remaining : CHUNK;
         SIZE_T got = 0;
         BOOL ok = ReadProcessMemory(hProc, reinterpret_cast<LPCVOID>(cur), buf.data(), toRead, &got);
-        if (ok && got > 0) { fwrite(buf.data(), 1, got, f); }
+        if (ok && got > 0)
+        {
+            if (fwrite(buf.data(), 1, got, f) != got)
+            {
+                writeErr = true;
+                break;
+            }
+        }
         if (!ok || got < toRead) { break; }
         remaining -= got;
         cur += got;
     }
 
-    fclose(f);
+    if (fclose(f) != 0) { writeErr = true; }
+    if (writeErr)
+    {
+        fprintf(stderr, "[!] Disk write/close failure on %s.\n", path.c_str());
+        if (outDiskError != nullptr) { *outDiskError = true; }
+        return false;
+    }
     return remaining == 0;
 }
 
@@ -173,7 +215,8 @@ bool ReadPtr(HANDLE hProc, unsigned long long addr, unsigned long long* out)
 
 // Walk the whole committed user address space and dump each region + manifest.
 // (Port of exec_tracker.cpp:DumpFullAddressSpace, gSnapshotFullMaxRegion == 0.)
-void DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::string& tag, DWORD tid)
+bool DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::string& tag, DWORD tid,
+                          std::vector<std::string>& emittedFiles)
 {
     const unsigned long long kUserMax = 0x00007FFFFFFF0000ULL;
 
@@ -184,6 +227,7 @@ void DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::strin
     unsigned long long addr = 0;
     size_t regions = 0, dumped = 0, skippedBig = 0;
     unsigned long long bytesDumped = 0;
+    bool diskError = false;
 
     while (addr < kUserMax)
     {
@@ -217,11 +261,17 @@ void DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::strin
                 unlocked = (VirtualProtectEx(hProc, mbi.BaseAddress, mbi.RegionSize,
                                              PAGE_EXECUTE_READ, &oldProt) != 0);
             }
-            char fn[400];
-            _snprintf_s(fn, sizeof(fn), _TRUNCATE, "%s\\region_%llx_%llx_%s_%s.bin", dir.c_str(),
+            char relFn[256];
+            _snprintf_s(relFn, sizeof(relFn), _TRUNCATE, "region_%llx_%llx_%s_%s.bin",
                         base, size, ProtectToString(mbi.Protect).c_str(),
                         RegionTypeToString(mbi.Type).c_str());
-            bool ok = DumpMemoryToBinary(hProc, std::string(fn), base, static_cast<size_t>(size));
+            std::string fullFn = dir + "\\" + relFn;
+            bool created = false;
+            bool fileDiskErr = false;
+            bool ok = DumpMemoryToBinary(hProc, fullFn, base, static_cast<size_t>(size),
+                                         &created, &fileDiskErr);
+            if (created) { emittedFiles.push_back(relFn); }
+            if (fileDiskErr) { diskError = true; }
             if (unlocked)
             {
                 DWORD tmp = 0;
@@ -229,7 +279,7 @@ void DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::strin
             }
             manifest << (ok ? (needUnlock ? " -> dumped(unlocked)" : " -> dumped")
                             : (needUnlock && !unlocked ? " -> SKIPPED(noaccess_unlock_failed)" : " -> partial"))
-                     << " file=" << fn;
+                     << " file=" << fullFn;
             dumped++;
             bytesDumped += size;
         }
@@ -244,10 +294,15 @@ void DumpFullAddressSpace(HANDLE hProc, const std::string& dir, const std::strin
              << " regions_dumped=" << dumped
              << " regions_skipped_over_cap=" << skippedBig
              << " bytes_dumped=" << Hex(bytesDumped) << "\n";
-    WriteTextFile(dir + "\\manifest.txt", manifest.str());
+    if (!WriteTextFile(dir + "\\manifest.txt", manifest.str()))
+    {
+        return false;
+    }
+    emittedFiles.push_back("manifest.txt");
 
     printf("[*] snapshot_full %s: %zu/%zu committed regions dumped (%llx bytes) -> %s\\\n",
            tag.c_str(), dumped, regions, bytesDumped, dir.c_str());
+    return !diskError;
 }
 
 // ---- hvtrace.json provenance ----
@@ -337,9 +392,10 @@ bool ResolveModuleForAddress(DWORD pid, unsigned long long addr,
 }
 
 // Write hvtrace.json: provenance the raw Pin dumps don't carry.
-void WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
+bool WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
                        unsigned long long targetRip, const std::string& dir,
-                       const std::string& tag, const std::string& prefix)
+                       const std::string& tag, const std::string& prefix,
+                       std::vector<std::string>& emittedFiles)
 {
     std::string image = QueryImagePath(hProc);
     std::string modName;
@@ -375,7 +431,12 @@ void WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
     j << "    \"format\": \"pinscan_full\"\n";
     j << "  }\n";
     j << "}\n";
-    WriteTextFile(dir + "\\hvtrace.json", j.str());
+    if (!WriteTextFile(dir + "\\hvtrace.json", j.str()))
+    {
+        return false;
+    }
+    emittedFiles.push_back("hvtrace.json");
+    return true;
 }
 
 // ---- snapshot.ext.json: versioned extended-state sidecar ----
@@ -398,9 +459,9 @@ void WriteSnapshotJson(HANDLE hProc, DWORD pid, DWORD hitTid,
 // Every fp_state value is byte-identical to the matching regs.txt row.
 #define HVSNAP_EXT_SIDECAR_SCHEMA "slf.hvtrace.snapshot-ext.v2"
 
-void WriteExtendedSidecar(HANDLE hProc, DWORD pid, DWORD hitTid,
+bool WriteExtendedSidecar(DWORD hitTid,
                           unsigned long long targetRip, const std::string& dir,
-                          const std::string& tag, const CONTEXT& parkedCtx,
+                          const CONTEXT& parkedCtx,
                           unsigned long long mFsBase, unsigned long long mGsBase, bool haveBases,
                           unsigned long long mCr0, unsigned long long mCr2, unsigned long long mCr3,
                           unsigned long long mCr4, unsigned long long mEfer, bool haveControl,
@@ -410,7 +471,8 @@ void WriteExtendedSidecar(HANDLE hProc, DWORD pid, DWORD hitTid,
                           unsigned long long mSysCs, unsigned long long mSysEsp, unsigned long long mSysEip,
                           unsigned long long mCpl, unsigned long long mGPat, unsigned long long mDbgCtl,
                           unsigned long long mTscGuest, unsigned long long mTscAux, unsigned long long mCr8,
-                          bool haveExtended)
+                          bool haveExtended,
+                          std::vector<std::string>& emittedFiles)
 {
     std::ostringstream j;
     j << "{\n";
@@ -557,30 +619,37 @@ void WriteExtendedSidecar(HANDLE hProc, DWORD pid, DWORD hitTid,
     j << "  \"cpuid\": {\n";
     {
         int info[4];
+        int l0[4] = {};
+        __cpuid(l0, 0);
+        unsigned maxLeaf = (unsigned)l0[0];
+        int ext0[4] = {};
+        __cpuid(ext0, 0x80000000);
+        unsigned maxExtLeaf = (unsigned)ext0[0];
         char brand[49] = {};
-        __cpuid(info, 0x80000002);
-        memcpy(brand + 0, info, 16);
-        __cpuid(info, 0x80000003);
-        memcpy(brand + 16, info, 16);
-        __cpuid(info, 0x80000004);
-        memcpy(brand + 32, info, 16);
+        if (maxExtLeaf >= 0x80000004u)
+        {
+            __cpuid(info, 0x80000002);
+            memcpy(brand + 0, info, 16);
+            __cpuid(info, 0x80000003);
+            memcpy(brand + 16, info, 16);
+            __cpuid(info, 0x80000004);
+            memcpy(brand + 32, info, 16);
+        }
         brand[48] = 0;
         j << "    \"brand\": \"" << JsonEscape(brand) << "\",\n";
-        __cpuid(info, 1);
+        if (maxLeaf >= 1u) { __cpuid(info, 1); } else { memset(info, 0, sizeof(info)); }
         j << "    \"leaf1_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
         j << "    \"leaf1_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
         j << "    \"leaf1_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
-        __cpuid(info, 7);
+        if (maxLeaf >= 7u) { __cpuidex(info, 7, 0); } else { memset(info, 0, sizeof(info)); }
         j << "    \"leaf7_ebx\": \"" << Hex((unsigned long long)(unsigned)info[1]) << "\",\n";
         j << "    \"leaf7_ecx\": \"" << Hex((unsigned long long)(unsigned)info[2]) << "\",\n";
         j << "    \"leaf7_edx\": \"" << Hex((unsigned long long)(unsigned)info[3]) << "\",\n";
-        __cpuidex(info, 0xd, 0);
+        if (maxLeaf >= 0xDu) { __cpuidex(info, 0xd, 0); } else { memset(info, 0, sizeof(info)); }
         j << "    \"leafD_eax\": \"" << Hex((unsigned long long)(unsigned)info[0]) << "\",\n";
-        // XCR0 via xgetbv (available when OSXSAVE; else absent).
-        if (((mCr4 >> 18) & 1) || haveControl == false)
+        // XCR0 via xgetbv (available only when host CPUID.1:ECX.OSXSAVE[27] is set).
+        if (HostHasOsXsave() && (((mCr4 >> 18) & 1) || haveControl == false))
         {
-            // host process must enable xgetbv usage: on Win it is permitted
-            // when OSXSAVE set; _xgetbv intrinsic reads register 0.
             unsigned long long xcr0 = _xgetbv(0);
             j << "    \"xcr0\": \"" << Hex(xcr0) << "\",\n";
         }
@@ -598,12 +667,23 @@ void WriteExtendedSidecar(HANDLE hProc, DWORD pid, DWORD hitTid,
     //     x87/SSE state already present in regs.txt via CONTEXT) ---
     j << "  \"xstate\": {\n";
     {
-        unsigned long long xcr0 = _xgetbv(0);
-        j << "    \"enabled_features\": \"" << Hex(xcr0) << "\",\n";
-        j << "    \"x87\": " << ((xcr0 & 1) ? "true" : "false") << ",\n";
-        j << "    \"sse\": " << ((xcr0 & 2) ? "true" : "false") << ",\n";
-        j << "    \"avx\": " << ((xcr0 & 4) ? "true" : "false") << ",\n";
-        j << "    \"avx512\": " << ((xcr0 & 0xe0) ? "true" : "false") << ",\n";
+        if (HostHasOsXsave())
+        {
+            unsigned long long xcr0 = _xgetbv(0);
+            j << "    \"enabled_features\": \"" << Hex(xcr0) << "\",\n";
+            j << "    \"x87\": " << ((xcr0 & 1) ? "true" : "false") << ",\n";
+            j << "    \"sse\": " << ((xcr0 & 2) ? "true" : "false") << ",\n";
+            j << "    \"avx\": " << ((xcr0 & 4) ? "true" : "false") << ",\n";
+            j << "    \"avx512\": " << ((xcr0 & 0xe0) ? "true" : "false") << ",\n";
+        }
+        else
+        {
+            j << "    \"enabled_features\": null,\n";
+            j << "    \"x87\": false,\n";
+            j << "    \"sse\": false,\n";
+            j << "    \"avx\": false,\n";
+            j << "    \"avx512\": false,\n";
+        }
         j << "    \"full_image\": \"absent\",\n";
         j << "    \"provenance\": \"host_cpu_enumeration\",\n";
         j << "    \"note\": \"x87/SSE values with field-level provenance are in fp_state; YMM/ZMM upper halves and k-masks land with the full-image blob in a later revision\"\n";
@@ -622,7 +702,12 @@ void WriteExtendedSidecar(HANDLE hProc, DWORD pid, DWORD hitTid,
     j << "    \"note\": \".pdata/.xdata are inside the dumped image bytes (region_14*_IMG dumps); dynamic VEH list discovery needs a documented walk - deferred rather than guessed\"\n";
     j << "  }\n";
     j << "}\n";
-    WriteTextFile(dir + "\\snapshot.ext.json", j.str());
+    if (!WriteTextFile(dir + "\\snapshot.ext.json", j.str()))
+    {
+        return false;
+    }
+    emittedFiles.push_back("snapshot.ext.json");
+    return true;
 }
 
 // ============================================================================
@@ -733,8 +818,11 @@ static std::string Sha256File(const std::string& path)
 //
 static bool ReadXsaveFeature(DWORD hitTid, DWORD feature, std::vector<unsigned char>& out)
 {
+    if (!HostHasOsXsave()) { return false; }
     unsigned long long xcr0 = _xgetbv(0);
-    if (!(xcr0 & (1ull << feature))) { return false; }
+    unsigned long long featureBit = (1ull << feature);
+    if ((xcr0 & featureBit) == 0) { return false; }
+    if ((GetEnabledXStateFeatures() & featureBit) == 0) { return false; }
 
     HANDLE th = OpenThread(THREAD_GET_CONTEXT, FALSE, hitTid);
     if (th == nullptr) { return false; }
@@ -746,16 +834,20 @@ static bool ReadXsaveFeature(DWORD hitTid, DWORD feature, std::vector<unsigned c
     std::vector<unsigned char> buf(ctxSize == 0 ? sizeof(CONTEXT) * 2 : ctxSize);
     if (InitializeContext(buf.data(), CONTEXT_XSTATE, &ctx, &ctxSize) && ctx != nullptr)
     {
-        if (SetXStateFeaturesMask(ctx, (1ull << feature) | 3ull /* legacy x87+SSE */) &&
+        if (SetXStateFeaturesMask(ctx, featureBit | 3ull /* legacy x87+SSE */) &&
             GetThreadContext(th, ctx))
         {
-            ULONG len = 0;
-            void* p = LocateXStateFeature(ctx, feature, &len);
-            if (p != nullptr && len > 0)
+            DWORD64 returnedMask = 0;
+            if (GetXStateFeaturesMask(ctx, &returnedMask) && (returnedMask & featureBit) != 0)
             {
-                const unsigned char* raw = static_cast<const unsigned char*>(p);
-                out.assign(raw, raw + len);
-                ok = true;
+                ULONG len = 0;
+                void* p = LocateXStateFeature(ctx, feature, &len);
+                if (p != nullptr && len > 0)
+                {
+                    const unsigned char* raw = static_cast<const unsigned char*>(p);
+                    out.assign(raw, raw + len);
+                    ok = true;
+                }
             }
         }
     }
@@ -778,12 +870,13 @@ static std::string BytesToHex(const unsigned char* p, size_t n)
 
 //
 // The v3 sidecar writer. Called LAST, after every other snapshot file exists
-// (integrity hashes them all; this file itself is excluded).
+// (integrity hashes only the files emitted by this snapshot; self excluded).
 //
-static void WriteExt3Sidecar(const std::string& dir,
+static bool WriteExt3Sidecar(const std::string& dir,
                              unsigned long long targetRip,
                              DWORD hitTid,
-                             const Ext3DescriptorTables& dt)
+                             const Ext3DescriptorTables& dt,
+                             const std::vector<std::string>& emittedFiles)
 {
     std::ostringstream j;
     j << "{\n";
@@ -804,7 +897,7 @@ static void WriteExt3Sidecar(const std::string& dir,
     __cpuid(ext, 0x80000000);
     unsigned maxExtLeaf = (unsigned)ext[0];
     int l1[4] = {};
-    __cpuid(l1, 1);
+    if (maxLeaf >= 1u) { __cpuid(l1, 1); }
     unsigned eax1 = (unsigned)l1[0];
     unsigned stepping = eax1 & 0xF;
     unsigned model = (eax1 >> 4) & 0xF;
@@ -814,7 +907,7 @@ static void WriteExt3Sidecar(const std::string& dir,
     if (family == 0xF) { family += extFamily; model |= (extModel << 4); }
 
     j << "  \"cpu_identity\": {\n";
-    j << "    \"vendor\": \"" << vendor << "\",\n";
+    j << "    \"vendor\": \"" << JsonEscape(vendor) << "\",\n";
     j << "    \"vendor_hex\": \"" << BytesToHex((const unsigned char*)vendor, 12) << "\",\n";
     j << "    \"max_leaf\": " << maxLeaf << ", \"max_extended_leaf\": " << maxExtLeaf << ",\n";
     j << "    \"family\": " << family << ", \"model\": " << model << ", \"stepping\": " << stepping << ",\n";
@@ -823,24 +916,32 @@ static void WriteExt3Sidecar(const std::string& dir,
     j << "    \"note\": \"vendor/family/model/stepping decoded per the SDM; family/model shown in display form; leaf1_eax also appears in the v2 sidecar (cpuid.leaf1_eax)\"\n";
     j << "  },\n";
 
-    // --- TSC calibration leaves (zeros mean not enumerated - stated, not guessed) ---
-    int l15[4] = {}; __cpuid(l15, 0x15);
-    int l16[4] = {}; __cpuid(l16, 0x16);
-    bool have15 = l15[0] != 0 && l15[1] != 0;
-    bool have16 = l16[0] != 0;
+    // --- TSC calibration leaves (guarded by maxLeaf; zeros mean not enumerated) ---
+    int l15[4] = {};
+    if (maxLeaf >= 0x15u) { __cpuid(l15, 0x15); }
+    int l16[4] = {};
+    if (maxLeaf >= 0x16u) { __cpuid(l16, 0x16); }
+    bool have15 = (maxLeaf >= 0x15u) && l15[0] != 0 && l15[1] != 0;
+    unsigned baseMhz = (maxLeaf >= 0x16u) ? ((unsigned)l16[0] & 0xFFFFu) : 0u;
+    unsigned maxMhz  = (maxLeaf >= 0x16u) ? ((unsigned)l16[1] & 0xFFFFu) : 0u;
+    unsigned busMhz  = (maxLeaf >= 0x16u) ? ((unsigned)l16[2] & 0xFFFFu) : 0u;
+    bool have16 = baseMhz != 0u;
     j << "  \"tsc_calibration\": {\n";
     if (have15)
     {
-        j << "    \"leaf15_core_clock_numerator\": " << (unsigned)l15[0] << ",\n";
-        j << "    \"leaf15_ref_clock_denominator\": " << (unsigned)l15[1] << ",\n";
-        if (l15[2] != 0) { j << "    \"leaf15_nominal_tsc_hz\": " << (unsigned)l15[2] << ",\n"; }
-        else { j << "    \"leaf15_nominal_tsc_hz\": null,\n"; }
+        // Per SDM CPUID leaf 0x15: EAX = denominator, EBX = numerator of
+        // TSC/core-crystal ratio; ECX = nominal core crystal clock Hz (0 if
+        // not enumerated).
+        j << "    \"leaf15_tsc_crystal_ratio_denominator\": " << (unsigned)l15[0] << ",\n";
+        j << "    \"leaf15_tsc_crystal_ratio_numerator\": " << (unsigned)l15[1] << ",\n";
+        if (l15[2] != 0) { j << "    \"leaf15_core_crystal_clock_hz\": " << (unsigned)l15[2] << ",\n"; }
+        else { j << "    \"leaf15_core_crystal_clock_hz\": null,\n"; }
     }
     if (have16)
     {
-        j << "    \"leaf16_base_mhz\": " << (unsigned)l16[0] << ",\n";
-        if (l16[1] != 0) { j << "    \"leaf16_max_mhz\": " << (unsigned)l16[1] << ",\n"; }
-        if (l16[2] != 0) { j << "    \"leaf16_bus_mhz\": " << (unsigned)l16[2] << ",\n"; }
+        j << "    \"leaf16_base_mhz\": " << baseMhz << ",\n";
+        if (maxMhz != 0u) { j << "    \"leaf16_max_mhz\": " << maxMhz << ",\n"; }
+        if (busMhz != 0u) { j << "    \"leaf16_bus_mhz\": " << busMhz << ",\n"; }
     }
     if (!have15 && !have16)
     {
@@ -863,7 +964,7 @@ static void WriteExt3Sidecar(const std::string& dir,
           << Hex(dt.tr_base) << "\", \"limit\": " << dt.tr_limit
           << ", \"attrib\": \"" << Hex((unsigned long long)dt.tr_attrib) << "\" },\n";
         j << "    \"provenance\": \"same_hit_guest\",\n";
-        j << "    \"note\": \"VMCB descriptor-cache view at the park event; base/limit are what SGDT/SIDT store, selectors what SLDT/STR store, attrib is the hidden descriptor-cache attribute word\"\n";
+        j << "    \"note\": \"VMCB descriptor-cache view at the park event; base/limit are what SGDT/SIDT store, selectors what SLDT/STR store, attrib is the AMD SVM VMCB 12-bit compacted attribute word (type[3:0], S[4], DPL[6:5], P[7], AVL[8], L[9], D/B[10], G[11])\"\n";
     }
     else
     {
@@ -940,60 +1041,83 @@ static void WriteExt3Sidecar(const std::string& dir,
         else
         {
             j << "    \"status\": \"absent\",\n";
-            unsigned long long xcr0 = _xgetbv(0);
-            if (!(xcr0 & 0x4ull)) { j << "    \"note\": \"AVX not enabled in XCR0 on this host (see v2 sidecar xstate); no extended features to read\"\n"; }
-            else { j << "    \"note\": \"CONTEXT_XSTATE read failed for the parked thread\"\n"; }
+            if (!HostHasOsXsave())
+            {
+                j << "    \"note\": \"OSXSAVE not enabled on this host; no extended XSAVE features to read\"\n";
+            }
+            else if ((_xgetbv(0) & 0x4ull) == 0)
+            {
+                j << "    \"note\": \"AVX not enabled in XCR0 on this host (see v2 sidecar xstate); no extended features to read\"\n";
+            }
+            else
+            {
+                j << "    \"note\": \"CONTEXT_XSTATE read failed or returned no extended features for the parked thread\"\n";
+            }
         }
     }
     j << "  },\n";
 
-    // --- integrity: sha256 of every emitted file (self excluded) ---
+    // --- integrity: sha256 of every file emitted by this snapshot (self excluded) ---
     j << "  \"integrity\": {\n";
     {
         std::vector<std::string> names;
-        WIN32_FIND_DATAA fd;
-        HANDLE find = FindFirstFileA((dir + "\\*").c_str(), &fd);
-        if (find != INVALID_HANDLE_VALUE)
+        names.reserve(emittedFiles.size());
+        for (const auto& f : emittedFiles)
         {
-            do {
-                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) { continue; }
-                if (strcmp(fd.cFileName, "snapshot.ext3.json") == 0) { continue; }
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { continue; }
-                names.push_back(fd.cFileName);
-            } while (FindNextFileA(find, &fd));
-            FindClose(find);
+            if (!f.empty() && f != "snapshot.ext3.json")
+            {
+                names.push_back(f);
+            }
         }
         std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
 
         unsigned long long totalBytes = 0;
         unsigned hashed = 0;
         std::ostringstream files;
         for (size_t i = 0; i < names.size(); ++i)
         {
-            std::string sha = Sha256File(dir + "\\" + names[i]);
-            if (sha.empty()) { continue; }
+            std::string fullPath = dir + "\\" + names[i];
+            std::string sha = Sha256File(fullPath);
+            if (sha.empty())
+            {
+                fprintf(stderr, "[!] Integrity SHA-256 failed for '%s'.\n", fullPath.c_str());
+                return false;
+            }
             unsigned long long sz = 0;
-            HANDLE f = CreateFileA((dir + "\\" + names[i]).c_str(), GENERIC_READ, FILE_SHARE_READ,
+            bool gotSize = false;
+            HANDLE f = CreateFileA(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f != INVALID_HANDLE_VALUE)
             {
                 LARGE_INTEGER li{};
-                if (GetFileSizeEx(f, &li)) { sz = (unsigned long long)li.QuadPart; }
+                if (GetFileSizeEx(f, &li) && li.QuadPart >= 0)
+                {
+                    sz = (unsigned long long)li.QuadPart;
+                    gotSize = true;
+                }
                 CloseHandle(f);
             }
+            if (!gotSize)
+            {
+                fprintf(stderr, "[!] Integrity GetFileSizeEx failed for '%s'.\n", fullPath.c_str());
+                return false;
+            }
+            if (hashed > 0) { files << ",\n"; }
             totalBytes += sz;
             ++hashed;
-            files << "    { \"name\": \"" << names[i] << "\", \"bytes\": " << sz
-                  << ", \"sha256\": \"" << sha << "\" }" << (i + 1 < names.size() ? "," : "") << "\n";
+            files << "    { \"name\": \"" << JsonEscape(names[i]) << "\", \"bytes\": " << sz
+                  << ", \"sha256\": \"" << sha << "\" }";
         }
+        if (hashed > 0) { files << "\n"; }
         j << "    \"algorithm\": \"sha256\",\n";
         j << "    \"files\": [\n" << files.str() << "    ],\n";
         j << "    \"total_files\": " << hashed << ", \"total_bytes\": " << totalBytes << ",\n";
-        j << "    \"note\": \"hashes every regular file in this snapshot directory except snapshot.ext3.json itself (this file is written last)\"\n";
+        j << "    \"note\": \"hashes every file emitted by this snapshot capture except snapshot.ext3.json itself (this file is written last)\"\n";
     }
     j << "  }\n";
     j << "}\n";
-    WriteTextFile(dir + "\\snapshot.ext3.json", j.str());
+    return WriteTextFile(dir + "\\snapshot.ext3.json", j.str());
 }
 
 } // namespace
@@ -1039,16 +1163,30 @@ bool WriteSnapshot(HANDLE hProc,
     std::string tag(tagbuf);
 
     std::string dir = outDir.empty() ? ("snapshot_full_" + tag) : (outDir + "\\snapshot_full_" + tag);
-    if (!outDir.empty()) { EnsureDirectoryExists(outDir); }
-    EnsureDirectoryExists(dir);
+    if (!outDir.empty() && !EnsureDirectoryExists(outDir)) { return false; }
+    if (!EnsureDirectoryExists(dir)) { return false; }
+
+    // Remove any pre-existing v3 sidecar so --no-ext3 (or a write failure)
+    // never leaves a stale snapshot.ext3.json in a reused directory.
+    DeleteFileA((dir + "\\snapshot.ext3.json").c_str());
 
     printf("[*] Snapshot at 0x%llx (%s) -> %s\\\n", targetRip, prefix.c_str(), dir.c_str());
 
-    auto dumpName = [&](const char* what, unsigned long long addr, unsigned long long sz) {
-        char b[420];
-        _snprintf_s(b, sizeof(b), _TRUNCATE, "%s\\%s_%s_%llx_%llx.bin", dir.c_str(), tag.c_str(),
-                    what, addr, sz);
+    std::vector<std::string> emittedFiles;
+    bool allWritesOk = true;
+
+    auto dumpRelName = [&](const char* what, unsigned long long addr, unsigned long long sz) {
+        char b[256];
+        _snprintf_s(b, sizeof(b), _TRUNCATE, "%s_%s_%llx_%llx.bin", tag.c_str(), what, addr, sz);
         return std::string(b);
+    };
+    auto dumpTracked = [&](const char* what, unsigned long long addr, unsigned long long sz) {
+        std::string rel = dumpRelName(what, addr, sz);
+        bool created = false;
+        bool diskErr = false;
+        DumpMemoryToBinary(hProc, dir + "\\" + rel, addr, static_cast<size_t>(sz), &created, &diskErr);
+        if (created) { emittedFiles.push_back(rel); }
+        if (diskErr) { allWritesOk = false; }
     };
 
     // --- open the hit thread and capture its full context ---
@@ -1202,17 +1340,22 @@ bool WriteSnapshot(HANDLE hProc,
             for (int b = 0; b < 16; ++b) { _snprintf_s(hx + b * 2, 3, _TRUNCATE, "%02x", (unsigned)raw[b]); }
             regs << "xmm" << i << "=" << hx << "\n";
         }
-        WriteTextFile(dir + "\\" + tag + "_regs.txt", regs.str());
+        std::string regsRel = tag + "_regs.txt";
+        if (!WriteTextFile(dir + "\\" + regsRel, regs.str()))
+        {
+            return false;
+        }
+        emittedFiles.push_back(regsRel);
     }
 
     // --- 2. TEB / PEB ---
     if (tebBase != 0)
     {
-        DumpMemoryToBinary(hProc, dumpName("teb", tebBase, 0x2000), tebBase, 0x2000);
+        dumpTracked("teb", tebBase, 0x2000);
     }
     if (pebBase != 0)
     {
-        DumpMemoryToBinary(hProc, dumpName("peb", pebBase, 0x1000), pebBase, 0x1000);
+        dumpTracked("peb", pebBase, 0x1000);
     }
 
     // --- 3. full stack (TEB+0x8 = StackBase, TEB+0x10 = StackLimit) ---
@@ -1223,8 +1366,7 @@ bool WriteSnapshot(HANDLE hProc,
         ReadPtr(hProc, tebBase + 0x10, &stackLimit);
         if (stackBase > stackLimit)
         {
-            DumpMemoryToBinary(hProc, dumpName("stack", stackLimit, stackBase - stackLimit),
-                               stackLimit, static_cast<size_t>(stackBase - stackLimit));
+            dumpTracked("stack", stackLimit, stackBase - stackLimit);
         }
     }
 
@@ -1235,7 +1377,7 @@ bool WriteSnapshot(HANDLE hProc,
         unsigned long long tlsArray = 0;
         if (ReadPtr(hProc, tebBase + 0x58, &tlsArray) && tlsArray != 0)
         {
-            DumpMemoryToBinary(hProc, dumpName("tls_ptrarray", tlsArray, 0x800), tlsArray, 0x800);
+            dumpTracked("tls_ptrarray", tlsArray, 0x800);
             int consecInvalid = 0;
             for (int i = 0; i < 256; ++i)
             {
@@ -1256,8 +1398,7 @@ bool WriteSnapshot(HANDLE hProc,
                         unsigned long long toDump = avail < 0x10000 ? avail : 0x10000;
                         if (toDump)
                         {
-                            DumpMemoryToBinary(hProc, dumpName("tls_block", blk, toDump), blk,
-                                               static_cast<size_t>(toDump));
+                            dumpTracked("tls_block", blk, toDump);
                             valid = true;
                         }
                     }
@@ -1266,33 +1407,51 @@ bool WriteSnapshot(HANDLE hProc,
                 else if (++consecInvalid >= 4) { break; }
             }
         }
-        DumpMemoryToBinary(hProc, dumpName("tls_slots", tebBase + 0x1480, 0x200), tebBase + 0x1480, 0x200);
+        dumpTracked("tls_slots", tebBase + 0x1480, 0x200);
     }
 
     // --- 4. whole committed address space + manifest ---
-    DumpFullAddressSpace(hProc, dir, tag, hitTid);
+    if (!DumpFullAddressSpace(hProc, dir, tag, hitTid, emittedFiles))
+    {
+        allWritesOk = false;
+    }
 
     // --- 5. hvtrace.json provenance (pid, image, module+offset, timestamp, version) ---
-    WriteSnapshotJson(hProc, targetPid, hitTid, targetRip, dir, tag, prefix);
+    if (!WriteSnapshotJson(hProc, targetPid, hitTid, targetRip, dir, tag, prefix, emittedFiles))
+    {
+        allWritesOk = false;
+    }
 
     // --- 6. snapshot.ext.json: versioned extended-state sidecar ---
-    WriteExtendedSidecar(hProc, targetPid, hitTid, targetRip, dir, tag, ctx,
-                         measuredFsBase, measuredGsBase, haveMeasuredBases,
-                         measuredCr0, measuredCr2, measuredCr3, measuredCr4,
-                         measuredEfer, haveMeasuredControl,
-                         measuredDr6, measuredDr7, measuredStar, measuredLStar,
-                         measuredCStar, measuredSfMask, measuredKernelGsBase,
-                         measuredSysenterCs, measuredSysenterEsp, measuredSysenterEip,
-                         measuredCpl, measuredGPat, measuredDbgCtl,
-                         measuredTscGuest, measuredTscAux, measuredCr8,
-                         haveMeasuredExtended);
+    if (!WriteExtendedSidecar(hitTid, targetRip, dir, ctx,
+                              measuredFsBase, measuredGsBase, haveMeasuredBases,
+                              measuredCr0, measuredCr2, measuredCr3, measuredCr4,
+                              measuredEfer, haveMeasuredControl,
+                              measuredDr6, measuredDr7, measuredStar, measuredLStar,
+                              measuredCStar, measuredSfMask, measuredKernelGsBase,
+                              measuredSysenterCs, measuredSysenterEsp, measuredSysenterEip,
+                              measuredCpl, measuredGPat, measuredDbgCtl,
+                              measuredTscGuest, measuredTscAux, measuredCr8,
+                              haveMeasuredExtended, emittedFiles))
+    {
+        allWritesOk = false;
+    }
+
+    if (!allWritesOk)
+    {
+        return false;
+    }
 
     // --- 7. snapshot.ext3.json: v3 extended-state sidecar. A SEPARATE file -
     //     the v2 sidecar above stays byte-stable. Written LAST so its
-    //     integrity section hashes every other file in the directory. ---
+    //     integrity section hashes every file emitted by this snapshot. ---
     if (writeExt3)
     {
-        WriteExt3Sidecar(dir, targetRip, hitTid, descriptorTables);
+        if (!WriteExt3Sidecar(dir, targetRip, hitTid, descriptorTables, emittedFiles))
+        {
+            DeleteFileA((dir + "\\snapshot.ext3.json").c_str());
+            return false;
+        }
     }
-    return true;
+    return allWritesOk;
 }

@@ -37,6 +37,10 @@
 #include "..\\hvsnap\\hvsnap_ioctl.h"
 #include "snapshot.h"
 
+static_assert(HVSNAP_STATE_V1_SIZE == 56u, "HVSNAP_STATE_V1_SIZE must match StolenTsc end");
+static_assert(HVSNAP_STATE_V2_SIZE == 240u, "HVSNAP_STATE_V2_SIZE must match HitCr8 end");
+static_assert(HVSNAP_STATE_V2_SIZE < sizeof(HVSNAP_STATE), "HVSNAP_STATE v3 fields must extend v2");
+
 namespace
 {
 
@@ -300,12 +304,25 @@ static DWORD g_CtrlPid = 0;
 static unsigned long long g_CtrlRip = 0;
 static unsigned long long g_CtrlParkStub = 0;
 static bool g_CtrlLaunched = false;
+static bool g_CtrlKeepParkStub = false;
+static std::vector<DWORD> g_CtrlFrozenTids;
+
+static bool IsTidInList(const std::vector<DWORD>& list, DWORD tid)
+{
+    for (DWORD id : list) { if (id == tid) { return true; } }
+    return false;
+}
 
 static void ReleaseTargetForInterrupt()
 {
     DWORD r = 0;
     if (!g_CtrlLockReady) { return; }
     EnterCriticalSection(&g_CtrlLock);
+    if (g_CtrlDevice == INVALID_HANDLE_VALUE && g_CtrlProcess == nullptr)
+    {
+        LeaveCriticalSection(&g_CtrlLock);
+        return;
+    }
     wprintf(L"\n[!] Interrupted: disarming.\n");
     if (g_CtrlDevice != INVALID_HANDLE_VALUE &&
         !DeviceIoControl(g_CtrlDevice, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &r, nullptr))
@@ -324,25 +341,49 @@ static void ReleaseTargetForInterrupt()
         {
             expected = st.ParkedCount;
         }
-        // Each thread in turn: suspend, move it if it sits on the park stub, resume.
-        // Resuming also undoes a freeze hvctl had in progress.
+        // Each thread in turn: suspend (if we haven't already frozen it), move it
+        // off the park stub if parked, and resume the exact suspend depth we hold.
         size_t moved = 0;
-        for (DWORD tid : EnumThreadIds(g_CtrlPid))
+        size_t failed = 0;
+        std::vector<DWORD> tids = EnumThreadIds(g_CtrlPid);
+        for (DWORD tid : tids)
         {
+            const bool alreadyFrozen = IsTidInList(g_CtrlFrozenTids, tid);
             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
-            if (th == nullptr) { continue; }
-            if (SuspendThread(th) != (DWORD)-1)
+            if (th == nullptr) { ++failed; continue; }
+            bool didTempSuspend = false;
+            if (!alreadyFrozen)
             {
-                alignas(16) CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(th, &ctx) && g_CtrlParkStub != 0 && ctx.Rip == g_CtrlParkStub)
+                if (SuspendThread(th) == (DWORD)-1)
+                {
+                    ++failed;
+                    CloseHandle(th);
+                    continue;
+                }
+                didTempSuspend = true;
+            }
+            alignas(16) CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(th, &ctx))
+            {
+                if (g_CtrlParkStub != 0 && ctx.Rip == g_CtrlParkStub)
                 {
                     ctx.Rip = g_CtrlRip;
-                    if (SetThreadContext(th, &ctx)) { ++moved; }
+                    if (SetThreadContext(th, &ctx)) { ++moved; } else { ++failed; }
                 }
             }
-            ResumeThread(th);
+            else
+            {
+                ++failed;
+            }
+            if (didTempSuspend) { ResumeThread(th); }
+            if (alreadyFrozen)  { ResumeThread(th); }
             CloseHandle(th);
+        }
+        g_CtrlFrozenTids.clear();
+        if (moved < expected || failed != 0)
+        {
+            g_CtrlKeepParkStub = true;
         }
         wprintf(L"[+] Released: moved %zu parked thread(s) off the park stub (the driver counted %llu); "
                 L"resumed the threads.\n", moved, expected);
@@ -527,6 +568,7 @@ int wmain(int argc, wchar_t** argv)
     // without a snapshot (disarm first, then the parked thread moved off the
     // stub and resumed). Set in the wait loop, read by the timeout line.
     bool   releasedWithoutHit = false;
+    bool   snapshotOk = true;
     // A parked thread could not be moved off the park stub: the stub is target
     // memory, so it is left alone and dies with the process.
     bool   keepParkStub = false;
@@ -761,20 +803,24 @@ int wmain(int argc, wchar_t** argv)
             wprintf(L"[!] Cannot create trace file %ls\n", binPath.c_str());
             goto cleanup;
         }
+        bool traceWriteOk = true;
         {
             unsigned recSize = static_cast<unsigned>(sizeof(HVSNAP_RECORD)), reserved = 0;
-            fwrite(kTraceMagic, 1, sizeof(kTraceMagic), bin);
-            fwrite(&recSize, sizeof(recSize), 1, bin);
-            fwrite(&reserved, sizeof(reserved), 1, bin);
+            if (fwrite(kTraceMagic, 1, sizeof(kTraceMagic), bin) != sizeof(kTraceMagic) ||
+                fwrite(&recSize, sizeof(recSize), 1, bin) != 1 ||
+                fwrite(&reserved, sizeof(reserved), 1, bin) != 1)
+            {
+                traceWriteOk = false;
+            }
         }
 
         std::vector<unsigned char> drainBuf(16u << 20);   // 16 MB per drain
         unsigned long long totalRecords = 0, totalDropped = 0;
-        const DWORD startTick = GetTickCount();
-        const DWORD deadline = (opt.DurationSec >= 0)
-                                   ? (startTick + static_cast<DWORD>(opt.DurationSec) * 1000)
-                                   : 0;
-        DWORD lastReport = startTick;
+        const ULONGLONG startTick = GetTickCount64();
+        const ULONGLONG deadline = (opt.DurationSec >= 0)
+                                   ? (startTick + static_cast<ULONGLONG>(opt.DurationSec) * 1000ULL)
+                                   : 0ULL;
+        ULONGLONG lastReport = startTick;
 
         wprintf(L"[*] TRACE running -> %ls  (ring=%u MB)\n", binPath.c_str(), opt.RingMb);
         if (opt.DurationSec >= 0) { wprintf(L"    duration=%ds", opt.DurationSec); }
@@ -782,7 +828,7 @@ int wmain(int argc, wchar_t** argv)
         if (opt.MaxRecords)       { wprintf(L", max-records=%llu", opt.MaxRecords); }
         wprintf(L"\n");
 
-        bool stop = false;
+        bool stop = !traceWriteOk;
         while (!stop)
         {
             DWORD outLen = 0;
@@ -794,8 +840,12 @@ int wmain(int argc, wchar_t** argv)
                 auto* h = reinterpret_cast<HVSNAP_DRAIN_HEADER*>(drainBuf.data());
                 if (h->RecordCount > 0)
                 {
-                    fwrite(drainBuf.data() + sizeof(HVSNAP_DRAIN_HEADER),
-                           sizeof(HVSNAP_RECORD), h->RecordCount, bin);
+                    if (fwrite(drainBuf.data() + sizeof(HVSNAP_DRAIN_HEADER),
+                               sizeof(HVSNAP_RECORD), h->RecordCount, bin) != h->RecordCount)
+                    {
+                        traceWriteOk = false;
+                        stop = true;
+                    }
                     totalRecords += h->RecordCount;
                     idle = false;
                 }
@@ -804,15 +854,15 @@ int wmain(int argc, wchar_t** argv)
             }
             if (idle) { Sleep(1); }
 
-            DWORD now = GetTickCount();
-            if (now - lastReport >= 1000)
+            ULONGLONG now = GetTickCount64();
+            if (now - lastReport >= 1000ULL)
             {
                 wprintf(L"\r[*] captured=%llu  dropped=%llu    ", totalRecords, totalDropped);
                 lastReport = now;
             }
 
             if (opt.MaxRecords != 0 && totalRecords >= opt.MaxRecords) { stop = true; }
-            if (deadline != 0 && GetTickCount() >= deadline) { stop = true; }
+            if (deadline != 0 && GetTickCount64() >= deadline) { stop = true; }
             if (deadline == 0 && _kbhit()) { (void)_getch(); stop = true; }
         }
 
@@ -840,8 +890,12 @@ int wmain(int argc, wchar_t** argv)
             auto* h = reinterpret_cast<HVSNAP_DRAIN_HEADER*>(drainBuf.data());
             if (h->RecordCount > 0)
             {
-                fwrite(drainBuf.data() + sizeof(HVSNAP_DRAIN_HEADER),
-                       sizeof(HVSNAP_RECORD), h->RecordCount, bin);
+                if (traceWriteOk &&
+                    fwrite(drainBuf.data() + sizeof(HVSNAP_DRAIN_HEADER),
+                           sizeof(HVSNAP_RECORD), h->RecordCount, bin) != h->RecordCount)
+                {
+                    traceWriteOk = false;
+                }
                 totalRecords += h->RecordCount;
             }
             totalDropped = h->TotalDropped;
@@ -851,7 +905,13 @@ int wmain(int argc, wchar_t** argv)
             DWORD r2 = 0;
             DeviceIoControl(dev, HVSNAP_IOCTL_TRACE_STOP, nullptr, 0, nullptr, 0, &r2, nullptr);
         }
-        fclose(bin);
+        if (fclose(bin) != 0) { traceWriteOk = false; }
+        if (!traceWriteOk)
+        {
+            wprintf(L"[!] TRACE write failed on %ls\n", binPath.c_str());
+            rc = 1;
+            goto cleanup;
+        }
         wprintf(L"[+] TRACE done: %llu records, %llu dropped -> %ls\n",
                 totalRecords, totalDropped, binPath.c_str());
         wprintf(L"    Convert to CSV: hvctl trace-tocsv \"%ls\" trace.csv\n", binPath.c_str());
@@ -863,9 +923,9 @@ int wmain(int argc, wchar_t** argv)
     {
         HVSNAP_STATE st{};
         DWORD ret = 0;
-        const DWORD deadline = GetTickCount() + opt.TimeoutSec * 1000;
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(opt.TimeoutSec) * 1000ULL;
         bool hit = false;
-        DWORD nextRecheck = GetTickCount();
+        ULONGLONG nextRecheck = GetTickCount64();
         // RECHECK polling state. `recheckSupported` is false only when RECHECK
         // cannot help at all: the driver has none (error 1), or the trap is not
         // armed. `recheckUsable` is false once polling has stopped: for that,
@@ -930,16 +990,26 @@ int wmain(int argc, wchar_t** argv)
                 descriptorTables.tr_selector = s.HitTrSelector;
             }
         };
-        while (GetTickCount() < deadline)
+        while (GetTickCount64() < deadline)
         {
-            if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) &&
-                st.Hit != 0)
+            if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr))
             {
-                hit = true;
-                absorb(st, ret);
-                break;
+                if (st.Hit != 0)
+                {
+                    hit = true;
+                    absorb(st, ret);
+                    break;
+                }
+                if (st.Active == 0 && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0)
+                {
+                    DWORD exitCode = 0;
+                    GetExitCodeProcess(proc, &exitCode);
+                    wprintf(L"[!] Target process (pid %lu) exited with code 0x%lx before hitting RIP 0x%llx.\n",
+                            pid, exitCode, rip);
+                    goto cleanup;
+                }
             }
-            if (recheckUsable && GetTickCount() >= nextRecheck)
+            if (recheckUsable && GetTickCount64() >= nextRecheck)
             {
                 HVSNAP_RECHECK_REPLY rcp{};
                 // Review fix (8): surface RECHECK failures instead of
@@ -1001,8 +1071,24 @@ int wmain(int argc, wchar_t** argv)
                         wprintf(L"[i] RECHECK answered again after %u failed call(s); polling goes on.\n", recheckFailures);
                     }
                     recheckFailures = 0;
-                    if (rcp.State == HVSNAP_RECHECK_NOT_ARMED)
+                    if (rcp.State == HVSNAP_RECHECK_STEP_REFUSED)
                     {
+                        wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
+                                L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
+                                rcp.NewGpa);
+                        rc = 3;
+                        goto cleanup;
+                    }
+                    else if (rcp.State == HVSNAP_RECHECK_NOT_ARMED)
+                    {
+                        if (WaitForSingleObject(proc, 0) == WAIT_OBJECT_0)
+                        {
+                            DWORD exitCode = 0;
+                            GetExitCodeProcess(proc, &exitCode);
+                            wprintf(L"[!] Target process (pid %lu) exited with code 0x%lx before hitting RIP 0x%llx.\n",
+                                    pid, exitCode, rip);
+                            goto cleanup;
+                        }
                         wprintf(L"[i] RECHECK: the trap is not armed, so there is nothing to follow. Polling stopped.\n");
                         recheckSupported = false;
                         recheckStoppedBecause = L"the trap is not armed";
@@ -1022,7 +1108,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 if (recheckUsable)
                 {
-                    nextRecheck = GetTickCount() + opt.RecheckMs;
+                    nextRecheck = GetTickCount64() + static_cast<ULONGLONG>(opt.RecheckMs);
                 }
             }
             Sleep(2);
@@ -1052,6 +1138,14 @@ int wmain(int argc, wchar_t** argv)
             {
                 wprintf(L"[!] RECHECK (final) failed (err %lu)\n", GetLastError());
             }
+            else if (rcf.State == HVSNAP_RECHECK_STEP_REFUSED)
+            {
+                wprintf(L"[!] Step-over refused on trapped page at unsafe instruction RIP=0x%llx "
+                        L"(trap disarmed cleanly without leaking RFLAGS.TF).\n",
+                        rcf.NewGpa);
+                rc = 3;
+                goto cleanup;
+            }
             else if (rcf.Changed != 0 || rcf.State == HVSNAP_RECHECK_PARKED)
             {
                 // A park that landed after the final QUERY must get its grace
@@ -1062,7 +1156,7 @@ int wmain(int argc, wchar_t** argv)
                 // HitReady, which is what QUERY reports. The gap is the few
                 // dozen instructions in between, so a short retry bridges it.
                 const bool parked = (rcf.State == HVSNAP_RECHECK_PARKED);
-                const DWORD graceMs = parked ? 5000 : 1000;
+                const ULONGLONG graceMs = parked ? 5000ULL : 1000ULL;
                 if (parked)
                 {
                     wprintf(L"[*] RECHECK (final): the target has parked; reading the hit\n");
@@ -1072,8 +1166,8 @@ int wmain(int argc, wchar_t** argv)
                     wprintf(L"[*] RECHECK (final): moved the VA trap (old GPA 0x%llx -> new GPA 0x%llx); waiting one more second\n",
                             rcf.OldGpa, rcf.NewGpa);
                 }
-                const DWORD graceDeadline = GetTickCount() + graceMs;
-                while (GetTickCount() < graceDeadline)
+                const ULONGLONG graceDeadline = GetTickCount64() + graceMs;
+                while (GetTickCount64() < graceDeadline)
                 {
                     if (DeviceIoControl(dev, HVSNAP_IOCTL_QUERY, nullptr, 0, &st, sizeof(st), &ret, nullptr) && st.Hit != 0)
                     {
@@ -1095,8 +1189,9 @@ int wmain(int argc, wchar_t** argv)
                     // any thread parked on the stub back to the target address
                     // and resume it. The trap is never left armed on purpose.
                     //
-                    wprintf(L"[!] The target parked, but its hit record was not read in %lu ms. "
+                    wprintf(L"[!] The target parked, but its hit record was not read in %llu ms. "
                             L"Releasing it without a snapshot.\n", graceMs);
+                    if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
                     unsigned long long expected = 0;
                     {
                         HVSNAP_STATE ps{};
@@ -1134,6 +1229,7 @@ int wmain(int argc, wchar_t** argv)
                             ctx.ContextFlags = CONTEXT_CONTROL;
                             bool onStub = false;
                             if (GetThreadContext(th, &ctx)) { onStub = (ctx.Rip == stubVa); }
+                            else { ++failed; }
                             if (onStub)
                             {
                                 ctx.Rip = rip;
@@ -1148,14 +1244,17 @@ int wmain(int argc, wchar_t** argv)
                         {
                             // A thread may still be on the stub: it stays, and dies with the process.
                             keepParkStub = true;
+                            g_CtrlKeepParkStub = true;
                             wprintf(L"[!] Not every parked thread could be moved: the park stub is left in place.\n");
                         }
                         releasedWithoutHit = true;
                         rc = 2;
+                        if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
                         // Straight to cleanup: no hit was read, so there is nothing to freeze
                         // or thaw (J's regression caught the fall-through into the hit path).
                         goto cleanup;
                     }
+                    if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
                 }
             }
         }
@@ -1190,18 +1289,21 @@ int wmain(int argc, wchar_t** argv)
 
     // --- freeze: suspend EVERY thread in the target (consistent) ---
     {
+        if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
         std::vector<DWORD> tids = EnumThreadIds(pid);
-        size_t suspended = 0;
+        g_CtrlFrozenTids.clear();
         for (DWORD tid : tids)
         {
             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
                                    FALSE, tid);
             if (th != nullptr)
             {
-                if (SuspendThread(th) != (DWORD)-1) { ++suspended; }
+                if (SuspendThread(th) != (DWORD)-1) { g_CtrlFrozenTids.push_back(tid); }
                 CloseHandle(th);
             }
         }
+        const size_t suspended = g_CtrlFrozenTids.size();
+        if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
         wprintf(L"[+] FROZEN: suspended %zu/%zu threads.\n", suspended, tids.size());
 
         if (snapshotMode)
@@ -1210,18 +1312,18 @@ int wmain(int argc, wchar_t** argv)
             std::string outDir = Narrow(opt.OutDir);
             std::string prefix = Narrow(opt.Prefix);
             wprintf(L"[*] Writing snapshot (this may take a moment)...\n");
-            bool ok = WriteSnapshot(proc, pid, hitTid, rip, outDir, prefix,
-                                    measuredFsBase, measuredGsBase, haveMeasuredBases,
-                                    measuredCr0, measuredCr2, measuredCr3,
-                                    measuredCr4, measuredEfer, haveMeasuredControl,
-                                    measuredDr6, measuredDr7, measuredStar, measuredLStar,
-                                    measuredCStar, measuredSfMask, measuredKernelGsBase,
-                                    measuredSysenterCs, measuredSysenterEsp, measuredSysenterEip,
-                                    measuredCpl, measuredGPat, measuredDbgCtl,
-                                    measuredTscGuest, measuredTscAux, measuredCr8,
-                                    haveMeasuredExtended, descriptorTables,
-                                    !opt.NoExt3);
-            wprintf(L"[%s] Snapshot %s.\n", ok ? L"+" : L"!", ok ? L"complete" : L"FAILED");
+            snapshotOk = WriteSnapshot(proc, pid, hitTid, rip, outDir, prefix,
+                                       measuredFsBase, measuredGsBase, haveMeasuredBases,
+                                       measuredCr0, measuredCr2, measuredCr3,
+                                       measuredCr4, measuredEfer, haveMeasuredControl,
+                                       measuredDr6, measuredDr7, measuredStar, measuredLStar,
+                                       measuredCStar, measuredSfMask, measuredKernelGsBase,
+                                       measuredSysenterCs, measuredSysenterEsp, measuredSysenterEip,
+                                       measuredCpl, measuredGPat, measuredDbgCtl,
+                                       measuredTscGuest, measuredTscAux, measuredCr8,
+                                       haveMeasuredExtended, descriptorTables,
+                                       !opt.NoExt3);
+            wprintf(L"[%s] Snapshot %s.\n", snapshotOk ? L"+" : L"!", snapshotOk ? L"complete" : L"FAILED");
         }
 
         // Debugger hand-off: `debug` mode, or `snapshot --handoff` (dump THEN hand
@@ -1232,6 +1334,7 @@ int wmain(int argc, wchar_t** argv)
         if (doHandoff)
         {
             const unsigned long long stubVa = reinterpret_cast<unsigned long long>(parkStub);
+            if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
             {
                 DWORD ret = 0;
                 if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
@@ -1246,16 +1349,25 @@ int wmain(int argc, wchar_t** argv)
             for (DWORD tid : EnumThreadIds(pid))
             {
                 HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, tid);
-                if (th == nullptr) { continue; }
+                if (th == nullptr) { keepParkStub = true; continue; }
                 alignas(16) CONTEXT ctx{};
                 ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(th, &ctx) && ctx.Rip == stubVa)
+                if (GetThreadContext(th, &ctx))
                 {
-                    ctx.Rip = rip;
-                    SetThreadContext(th, &ctx);
+                    if (ctx.Rip == stubVa)
+                    {
+                        ctx.Rip = rip;
+                        if (!SetThreadContext(th, &ctx)) { keepParkStub = true; }
+                    }
+                }
+                else
+                {
+                    keepParkStub = true;
                 }
                 CloseHandle(th);
             }
+            if (keepParkStub) { g_CtrlKeepParkStub = true; }
+            if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
             wprintf(L"\n");
             wprintf(L"[+] DEBUG HANDOFF READY\n");
             wprintf(L"    PID       : %lu\n", pid);
@@ -1317,38 +1429,67 @@ int wmain(int argc, wchar_t** argv)
 
     // --- restore & resume ---
     {
+        if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
         // 1) DISARM first (driver restores the NPT to the original large page,
         //    and releases its lock on the target's page).
-        DWORD ret = 0;
-        if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
+        if (armed)
         {
-            armed = false;
-        }
-        else
-        {
-            wprintf(L"[!] DISARM failed (err %lu).\n", GetLastError());
+            DWORD ret = 0;
+            if (DeviceIoControl(dev, HVSNAP_IOCTL_DISARM, nullptr, 0, nullptr, 0, &ret, nullptr))
+            {
+                armed = false;
+            }
+            else
+            {
+                wprintf(L"[!] DISARM failed (err %lu).\n", GetLastError());
+            }
         }
 
-        // 2) fix any thread parked on the stub (RIP -> original rip), resume all.
+        // 2) fix any thread parked on the stub (RIP -> original rip), resume every
+        //    thread we suspended (tracked in g_CtrlFrozenTids so we never double-resume).
         std::vector<DWORD> tids = EnumThreadIds(pid);
         const unsigned long long stubVa = reinterpret_cast<unsigned long long>(parkStub);
         size_t fixed = 0;
+        size_t moveFailed = 0;
         for (DWORD tid : tids)
         {
+            const bool wasFrozen = IsTidInList(g_CtrlFrozenTids, tid);
             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT,
                                    FALSE, tid);
-            if (th == nullptr) { continue; }
+            if (th == nullptr) { ++moveFailed; continue; }
+
+            bool tempSuspended = false;
+            if (!wasFrozen)
+            {
+                if (SuspendThread(th) != (DWORD)-1) { tempSuspended = true; }
+                else { ++moveFailed; CloseHandle(th); continue; }
+            }
 
             alignas(16) CONTEXT ctx{};
             ctx.ContextFlags = CONTEXT_CONTROL;
-            if (GetThreadContext(th, &ctx) && ctx.Rip == stubVa)
+            if (GetThreadContext(th, &ctx))
             {
-                ctx.Rip = rip;
-                if (SetThreadContext(th, &ctx)) { ++fixed; }
+                if (ctx.Rip == stubVa)
+                {
+                    ctx.Rip = rip;
+                    if (SetThreadContext(th, &ctx)) { ++fixed; } else { ++moveFailed; }
+                }
             }
-            ResumeThread(th);
+            else
+            {
+                ++moveFailed;
+            }
+            if (tempSuspended) { ResumeThread(th); }
+            if (wasFrozen)     { ResumeThread(th); }
             CloseHandle(th);
         }
+        g_CtrlFrozenTids.clear();
+        if (moveFailed != 0)
+        {
+            keepParkStub = true;
+            g_CtrlKeepParkStub = true;
+        }
+        if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
         wprintf(L"[+] Thawed: fixed %zu parked thread(s), resumed threads.\n", fixed);
         if (opt.Cloak)
         {
@@ -1360,7 +1501,7 @@ int wmain(int argc, wchar_t** argv)
                         L"(still active; run 'hvctl cloak-off' when done).\n", st.StolenTsc);
             }
         }
-        rc = 0;
+        rc = (snapshotMode && !snapshotOk) ? 1 : 0;
     }
 
     // --- optional termination after a clean thaw (--terminate-after) ---
@@ -1391,6 +1532,7 @@ cleanup:
     // same handles and this same stub. Hold its lock from here to the last
     // close, so it never uses a handle about to close, or a stub being freed.
     if (g_CtrlLockReady) { EnterCriticalSection(&g_CtrlLock); }
+    if (g_CtrlKeepParkStub) { keepParkStub = true; }
     if (armed)
     {
         // DISARM before anything else happens to the target, and it must
@@ -1420,7 +1562,8 @@ cleanup:
     if (launched && rc != 0 && proc != nullptr && !armed)
     {
         wprintf(releasedWithoutHit ? L"[!] Terminating launched target (released without a snapshot).\n"
-                                   : L"[!] Terminating launched target (setup failed before freeze).\n");
+                : (snapshotMode && !snapshotOk) ? L"[!] Terminating launched target (snapshot write failed).\n"
+                : L"[!] Terminating launched target (setup failed before freeze).\n");
         TerminateProcess(proc, 1);
     }
     if (hLaunchThread != nullptr) { CloseHandle(hLaunchThread); }
@@ -1428,6 +1571,7 @@ cleanup:
     g_CtrlDevice = INVALID_HANDLE_VALUE;
     g_CtrlProcess = nullptr;
     g_CtrlParkStub = 0;
+    g_CtrlFrozenTids.clear();
     if (proc != nullptr) { CloseHandle(proc); }
     if (dev != INVALID_HANDLE_VALUE) { CloseHandle(dev); }
     if (g_CtrlLockReady) { LeaveCriticalSection(&g_CtrlLock); }
